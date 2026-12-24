@@ -1,6 +1,7 @@
 import * as V from '/viewer.js';
 import { Live, supported } from '/live.js';
 import { RIMS, tyresFor, tyreTall, pickTyre } from '/wheels.js';
+import * as P from '/parts.js';
 
 const $ = id => document.getElementById(id);
 const api = async (path, opt = {}) => {
@@ -108,6 +109,159 @@ function syncWheels() {
   $('tyreOwn').hidden = $('whTyre').value !== 'own';
   put('whTW', wheels.tyre); put('whTS', wheels.side);
 }
+// ---- separate parts, such as a wing. Places are in the car's own frame, see parts.js
+let parts = [], sel = null, groupId = null, goal = 'down';
+const fresh = new Set(), fetching = new Set();      // just added, still to be placed; and being loaded
+const partModel = id => state.models.find(m => m.id === id && m.role === 'part');
+const keyOf = id => `${id}:${partModel(id)?.version}`;
+const ready = p => p.on && partModel(p.id)?.status === 'ready' && V.hasPart(keyOf(p.id));
+const spec = (p, more) => ({ key: keyOf(p.id), id: p.id, turn: P.partTurn(p), scale: p.scale, at: [p.x, p.y, p.z], mirror: p.mirror, on: p.id === sel, ...more });
+const chosen = () => parts.find(p => p.id === sel && ready(p));
+let carIs = {};
+/** Length, width and height of the car, in metres. */
+function carSize() {
+  const key = JSON.stringify([modelId, modelVer, base, scale]);
+  if (carIs.key !== key) carIs = { key, size: V.measure(rotation(false)).size.map(x => x * scale) };
+  return carIs.size;
+}
+const heightOf = p => grounded() ? V.placeParts([spec(p)])[0]?.at[2] ?? p.z : p.z;
+/** Keep a part out of the road. */
+function lift(p) {
+  if (!grounded()) return;
+  const low = V.partBox(V.placeParts([spec(p)])).min[2];
+  if (low < 0.005) p.z += 0.005 - low;
+}
+function toTail(p) {
+  const [L, , H] = carSize(), g = V.partPoints(keyOf(p.id)), s = P.sizeOf(g.pos, P.partTurn(p)).size.map(x => x * p.scale);
+  p.x = L / 2 - s[0] / 2; p.y = 0;
+  p.z = Math.max(0.85 * H, V.topAt(p.x - s[0] / 2, p.x + s[0] / 2) + s[2] / 2 + 0.3 * s[0]);
+}
+/** Work out how a part that was just added goes on this car. */
+function firstPlace(p) {
+  const m = partModel(p.id), g = V.partPoints(keyOf(p.id)), car = state.models.find(x => x.id === modelId), [L, W, H] = carSize();
+  const drawn = P.sizeOf(g.pos, base).size.map(x => x * scale);
+  if (car?.mid && m.mid && m.report.unit === car.report.unit) {        // drawn in the same file as the car?
+    const c = V.measure(rotation(false)), d = m.mid.map((x, k) => x - car.mid[k]);
+    const at = base.map((r, k) => (r[0] * d[0] + r[1] * d[1] + r[2] * d[2] - (k < 2 ? (c.lo[k] + c.hi[k]) / 2 : c.lo[2])) * scale);
+    if (P.drawnInPlace(at, drawn, m.mid.map(x => x * scale), [L, W, H])) {
+      Object.assign(p, { rot: base, scale, x: at[0], y: at[1], z: at[2] });
+      return `${m.name} is where it was drawn on the car.`;
+    }
+  }
+  p.rot = drawn[1] > drawn[0] && drawn[0] > drawn[2] && m.report.unit === scale ? base : P.guessTurn(g.pos, g.idx);
+  p.scale = P.guessScale(P.sizeOf(g.pos, p.rot).size[1], m.report.unit, W, m.report.unit_known);
+  toTail(p);
+  return `${m.name} is above the tail. Check that it's the right way round, then drag it into place.`;
+}
+/** Fetch the shapes of the parts in use, then show them. */
+async function loadParts() {
+  if (modelVer == null || arranging) return;
+  for (const p of [...parts]) {
+    const m = partModel(p.id), key = keyOf(p.id);
+    if (!p.on || m?.status !== 'ready') { if (m?.status === 'failed' && fresh.delete(p.id)) { partNote(m.error); p.on = false; } continue; }
+    if ((V.hasPart(key) && p.rot) || fetching.has(key)) continue;
+    fetching.add(key);
+    const on = modelId;
+    try {
+      if (!V.hasPart(key)) V.loadPart(key, await (await api(`models/${p.id}/mesh`)).arrayBuffer(), m.report?.sealed !== false);
+      if (on !== modelId) continue;
+      if (!p.rot) { partNote(firstPlace(p)); sel = p.id; }
+      if (live || starting) continue;
+      if (!shown) preview(fresh.has(p.id));
+      fresh.delete(p.id); remember(); drawPartList();
+    } catch (e) { partNote(e.message); } finally { fetching.delete(key); }
+  }
+}
+const partNote = text => { $('partNote').textContent = text; };
+const PARTS = 'Add a wing, splitter or anything else as its own file, then drag it into place.';
+async function addPart(file) {
+  partNote(`Copying ${file.name} into the app…`);
+  try { usePart(await (await api('models?part=1&name=' + encodeURIComponent(file.name) + ($('autoFill').checked ? '&fill=1' : ''), { method: 'POST', body: file })).json()); }
+  catch (e) { partNote(e.message); }
+}
+async function usePart(m) {
+  parts.push({ id: m.id, on: true, rot: null, scale: 1, x: 0, y: 0, z: 0, angle: 0, mirror: false });
+  fresh.add(m.id); sel = m.id;
+  partNote('Getting the part ready…');
+  await poll();
+}
+$('pickPart').onclick = () => $('partFile').click();
+$('partFile').onchange = () => { if ($('partFile').files[0]) addPart($('partFile').files[0]); $('partFile').value = ''; };
+/** Back to the setup if something else is on screen, so changes can be seen. */
+function showSetup() { runId = null; preview(false); render(); }
+function drawPartList() {
+  const all = state.models.filter(m => m.role === 'part').sort((a, b) => a.created - b.created);
+  $('partList').replaceChildren(...all.map(m => {
+    const p = parts.find(q => q.id === m.id);
+    const li = item(m.name, m.status === 'ready' ? '' : m.status === 'failed' ? 'failed' : 'preparing', p?.on && m.id === sel, () => {
+      if (!p?.on) return c.click();
+      sel = m.id; showSetup(); drawPartList();
+    }, () => remove('models/' + m.id, m.name));
+    const c = el('input', { type: 'checkbox', checked: !!p?.on, ariaLabel: `Put ${m.name} on this model` });
+    c.onchange = async () => {
+      if (!p) return void usePart(m);
+      p.on = c.checked; sel = p.on ? p.id : sel === p.id ? null : sel;
+      await loadParts(); showSetup(); drawPartList(); remember();
+    };
+    li.prepend(c);
+    return li;
+  }));
+  if (!all.length) { partNote(PARTS); $('partNote').append(' Or try a ', el('button', { className: 'link', textContent: 'simple wing', onclick: () => post('samples', { name: 'Simple wing' }).then(usePart).catch(e => partNote(e.message)) }), '.'); }
+  syncPart();
+}
+function syncPart() {
+  const p = chosen();
+  $('partOpts').hidden = !p || !!shown || !!live || arranging;
+  $('focusRow').hidden = parts.some(ready);
+  if (!p) return;
+  const mm = x => Math.round(x * 1000), put = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; }, [L] = carSize();
+  put('ptZ', mm(heightOf(p))); put('ptX', mm(p.x < 0 ? p.x + L / 2 : L / 2 - p.x)); put('ptY', mm(p.y)); put('ptA', +p.angle.toFixed(1));
+  put('ptW', mm(P.sizeOf(V.partPoints(keyOf(p.id)).pos, p.rot).size[1] * p.scale));
+  $('ptZName').textContent = grounded() ? 'Height above the road' : 'Height above the underside';
+  $('ptXName').textContent = p.x < 0 ? 'Behind the nose' : 'Ahead of the tail';
+  $('ptM').checked = p.mirror;
+  trySync();
+}
+function partChanged(done = true) { const p = chosen(); if (p) lift(p); preview(false); if (done) remember(); }
+for (const [id, fn] of Object.entries({
+  ptZ: (p, x) => { p.z += x / 1000 - heightOf(p); }, ptX: (p, x) => { const L = carSize()[0]; p.x = p.x < 0 ? x / 1000 - L / 2 : L / 2 - x / 1000; },
+  ptY: (p, x) => { p.y = x / 1000; }, ptA: (p, x) => { p.angle = Math.max(-90, Math.min(90, x)); },
+  ptW: (p, x) => { if (x > 0) p.scale = x / 1000 / P.sizeOf(V.partPoints(keyOf(p.id)).pos, p.rot).size[1]; } }))
+  $(id).onchange = () => { const p = chosen(); if (p && $(id).value !== '') fn(p, n(id)); $(id).blur(); partChanged(); };
+$('ptM').onchange = () => { const p = chosen(); p.mirror = $('ptM').checked; if (p.mirror && !p.y) p.y = 0.4 * carSize()[1]; partChanged(); };
+for (const [id, q] of [['ptSpin', [[0, -1, 0], [1, 0, 0], [0, 0, 1]]], ['ptRoll', [[1, 0, 0], [0, 0, -1], [0, 1, 0]]], ['ptTip', [[0, 0, -1], [0, 1, 0], [1, 0, 0]]]])
+  $(id).onclick = () => { const p = chosen(); p.rot = mul(q, p.rot); partChanged(); };
+$('ptTail').onclick = () => { toTail(chosen()); partChanged(); };
+/** A part dragged in the view, see PartDrag. */
+function movePart(id, start, by) {
+  const p = parts.find(q => q.id === id);
+  if (!start) { sel = id; drawPartList(); return { x: p.x, y: p.y, z: p.z }; }
+  if (!by) return void (drawPartList(), remember());
+  const d = V.inCar(by), y = start.y + d[1];
+  Object.assign(p, { x: start.x + d[0], y: !p.mirror && Math.abs(y) < 0.03 * carSize()[1] ? 0 : y, z: start.z + d[2] });
+  partChanged(false);
+  const mm = x => `${Math.round(x * 1000).toLocaleString('en-US')} mm`, tail = carSize()[0] / 2 - p.x;
+  return `${mm(heightOf(p))} up, ${p.x < 0 ? `${mm(p.x + carSize()[0] / 2)} behind the nose` : tail < 0 ? `${mm(-tail)} behind the tail` : `${mm(tail)} ahead of the tail`}${p.y ? `, ${mm(Math.abs(p.y))} off center` : ''}`;
+}
+// ---- trying it in several spots
+/** Every spot to test, as copies of the part. */
+function spots() {
+  const p = chosen(), get = k => P.spread(+$('tr' + k).value, Math.max(0, n(`tr${k}s`)));
+  return p ? get('Z').flatMap(z => get('X').flatMap(x => get('A').map(a => ({ ...p, z: p.z + z / 1000, x: p.x + x / 1000, angle: p.angle + a })))) : [];
+}
+const lowest = list => Math.min(...list.map(p => V.partBox(V.placeParts([spec(p)])).min[2]));
+function trySync() {
+  const list = spots(), k = list.length, one = k === 1;
+  for (const a of 'ZXA') $(`tr${a}s`).disabled = $('tr' + a).value === '1';
+  const took = state.runs.filter(r => r.status === 'done' && r.params.quality === quality && (r.params.focus || r.params.parts?.length)).map(r => r.result.seconds).sort((a, b) => a - b);
+  const each = took.length ? took[took.length >> 1] : quality === 'quick' ? 240 : null, min = each && Math.max(1, Math.round((k + 1) * each / 60));
+  const trouble = k > 30 ? 'That\'s more than 30 spots. Try fewer.' : grounded() && lowest(list) < 0 ? 'The lowest spot is in the road. Raise the part or put the heights closer together.' : '';
+  $('trNote').textContent = trouble || `${one ? 'Runs the model with the part and without it' : `Runs all ${k} spots, plus one without the part`}, so you see what the part changes.`
+    + (min ? ` About ${min < 90 ? `${min} min` : `${fmt(min / 60, 2)} hours`} at ${quality[0].toUpperCase() + quality.slice(1)}.` : '');
+  $('trGo').textContent = one ? 'Test with and without it' : `Test ${k} spots`;
+  $('trGo').disabled = !!trouble;
+}
+for (const id of ['trZ', 'trX', 'trA', 'trZs', 'trXs', 'trAs']) $(id).onchange = () => { trySync(); preview(false); };
 const KIND = {
   car: 'Sits on a road.',
   plane: 'Flies in open air. Drag and lift are rated against wing area.',
@@ -148,8 +302,10 @@ function moveFocus(spec, done) {
   if (done) { localStorage.setItem('focus', JSON.stringify(spec)); remember(); }
 }
 function focusNote() {
-  $('focus').checked = !!focus; $('focusNote').hidden = !focus;
+  const own = parts.some(ready);
+  $('focus').checked = !!focus; $('focusNote').hidden = !focus && !own;
   $('qualityNote').textContent = QUAL[quality];
+  if (own) return void ($('focusNote').textContent = 'Most of the detail goes to the part you added, and the rest of the model is done roughly.');
   if (!focus) return;
   const s = focus.size.map(x => fmt(x / lenUnit()));
   $('focusNote').textContent = `Click the part to put the box on it, then pull the dots to fit. Most of the detail goes there, and the rest of the model is done roughly. You also get the drag and lift of the inside by itself. `
@@ -160,9 +316,13 @@ function preview(refit) {
   if (!modelId || modelVer == null) return;
   stopLive();
   shown = null;
-  V.showModel({ rot: rotation(!arranging), scale, onGround: grounded(), gap: n('gap') / 1000, wheel: arranging ? null : wheelSpec() }, refit);
+  const on = arranging ? [] : parts.filter(p => ready(p) && p.rot).map(p => spec(p)), p = on.length && chosen(), many = p ? spots() : [];
+  const ghosts = many.length > 1 && many.length <= 30 ? many.filter(q => q.x !== p.x || q.z !== p.z || q.angle !== p.angle).map(q => spec(q, { ghost: true })) : [];
+  V.showModel({ rot: rotation(!arranging), base: rotation(false), scale, onGround: grounded(), gap: n('gap') / 1000, wheel: arranging ? null : wheelSpec(), parts: [...on, ...ghosts] }, refit);
+  V.onParts(on.length ? movePart : null);
+  syncPart();
   V.onWheels(arranging || !wheels ? null : moveWheels);
-  if (focus && !arranging) V.showFocus(focus, moveFocus);
+  if (focus && !arranging && !on.length) V.showFocus(focus, moveFocus);
   $('modes').hidden = $('legend').hidden = true;
   backButton();
 }
@@ -179,7 +339,7 @@ for (const g of ['kind', 'quality']) $(g).onclick = e => {
   if (!v) return;
   if (g === 'kind') kind = v; else quality = v;
   syncPanel();
-  if (g === 'kind') preview(true);
+  if (g === 'kind') preview(true); else syncPart();
 };
 // ---- positioning the model
 let arranging = false, past = [], guessed = null;
@@ -304,7 +464,7 @@ $('name').oninput = () => { nameTouched = $('name').value.trim() !== ''; };
 const KEEP = ['pitch', 'yaw', 'gap', 'speed', 'speedUnit', 'wing', 'lenUnit', 'rho'];
 function remember() {
   if (!modelId || modelVer == null) return;
-  const o = { kind, base, scale, wheelMode, wheels, focus, moving: $('moving').checked };
+  const o = { kind, base, scale, wheelMode, wheels, focus, parts: parts.filter(p => p.rot), moving: $('moving').checked };
   for (const k of KEEP) o[k] = $(k).value;
   localStorage.setItem('setup-' + modelId, JSON.stringify(o));
 }
@@ -340,7 +500,8 @@ addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; document.bo
 addEventListener('dragover', e => e.preventDefault());
 addEventListener('drop', e => {
   e.preventDefault(); depth = 0; document.body.classList.remove('dragging');
-  addFile(e.dataTransfer.files[0]);
+  const f = e.dataTransfer.files[0];
+  if (f && e.target.closest?.('#partSec')) addPart(f); else addFile(f);
 });
 document.querySelectorAll('[data-sample]').forEach(b => b.onclick = async () => {
   kind = b.dataset.sample.includes('plane') ? 'plane' : 'car';
@@ -354,10 +515,10 @@ function selectModel(id) {
     setArranging(false, false);
     base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]; guessed = null;
     $('pitch').value = $('yaw').value = $('pitchSlide').value = $('yawSlide').value = 0;
-    nameTouched = false; modelVer = null; wheelMode = 'none'; wheels = null; focus = null; $('gap').value = 0;
+    nameTouched = false; modelVer = null; wheelMode = 'none'; wheels = null; focus = null; parts = []; sel = null; $('gap').value = 0;
     showFix(state.models.find(x => x.id === id)?.options || {});
   } else if (modelVer != null) { runId = null; preview(true); }
-  modelId = id; runId = null;
+  modelId = id; runId = groupId = null;
   render();
   loadModel();
 }
@@ -375,7 +536,8 @@ async function loadModel() {
     if (first) {
       scale = m.report.unit;
       if (kept) {
-        ({ kind, base, scale, wheelMode = 'none', wheels = null, focus = null } = kept);
+        ({ kind, base, scale, wheelMode = 'none', wheels = null, focus = null, parts = [] } = kept);
+        sel = parts.find(p => p.on)?.id ?? null;
         for (const k of KEEP) if (kept[k] != null) $(k).value = kept[k];
         $('moving').checked = kept.moving ?? true;
         for (const k of ['pitch', 'yaw']) $(k + 'Slide').value = n(k);
@@ -389,7 +551,8 @@ async function loadModel() {
       }
       $('unit').value = [...$('unit').options].find(o => +o.value === scale)?.value || 'custom';
     }
-    syncPanel(); syncSize(); suggestName(); preview(true); render();
+    syncPanel(); syncSize(); suggestName(); preview(true); drawPartList(); render();
+    loadParts();
     if (first && !kept) setArranging(true);          // a new model: check it before anything else
   } catch (e) { notice(e.message, 'bad'); } finally { loading = null; }
 }
@@ -406,7 +569,8 @@ $('fxGo').onclick = async () => {
 };
 
 // ---------------------------------------------------------------- runs
-$('run').onclick = async () => {
+/** Check the settings and collect what a test needs, or say what's wrong and return nothing. */
+function testParams() {
   $('runError').textContent = '';
   setArranging(false);
   const sp = speedMs();
@@ -414,16 +578,40 @@ $('run').onclick = async () => {
   if (sp > 100) return void ($('runError').textContent =
     'That\'s over 224 mph. Above that, air starts to compress and these results would be wrong.');
   if (!(n('rho') >= 0.05 && n('rho') <= 10)) return void ($('runError').textContent = 'Air density has to be between 0.05 and 10 kg/m³. Normal air is 1.225.');
-  if (focus && !V.focusCorners()) { runId = null; preview(false); }       // a result is on screen, so the box isn't
-  const box = focus ? V.focusCorners() : null;
+  if (shown || live) { runId = null; preview(false); }       // something else is on screen, so the parts and the box aren't
+  const on = parts.filter(ready);
+  return {
+      model: modelId, name: $('name').value.trim(), parts: sendParts(on), rotation: rotation(), scale, speed: sp, density: n('rho'), kind, quality,
+      ground: grounded(), moving_ground: $('moving').checked, clearance: grounded() ? n('gap') / 1000 : 0,
+      wheels: wheelMode === 'none' ? null : V.wheelList(), wheels_own: wheelMode === 'own', focus: focus && !on.length ? V.focusCorners() : null,
+      pitch: n('pitch'), yaw: n('yaw'), wing_area: kind === 'plane' && n('wing') > 0 ? n('wing') : null };
+}
+const sendParts = list => V.placeParts(list.map(p => spec(p))).map(({ id, rotation, scale, at, flip }) => ({ model: id, rotation, scale, at, flip }));
+$('trGo').onclick = async () => {
+  const p = chosen(), list = spots(), params = testParams();
+  if (!params) return void $('runError').scrollIntoView({ block: 'nearest' });
+  // Every test gets the same box, big enough for all the spots, so only the part differs
+  const rest = parts.filter(q => ready(q) && q !== p), b = V.partBox(V.placeParts([...list, ...rest].map(q => spec(q)))), pad = 0.03 * Math.max(...b.max.map((x, k) => x - b.min[k]));
+  const box = { min: b.min.map(x => x - pad), max: b.max.map(x => x + pad) };
+  const name = partModel(p.id).name, group = { id: Math.random().toString(36).slice(2, 12).padEnd(10, '0'), name: `${name} on ${state.models.find(m => m.id === modelId).name}`, part: p.id };
+  $('trGo').disabled = true;
+  try {
+    for (const q of [null, ...list]) {
+      const spot = q && { x: q.x, y: q.y, z: q.z, angle: q.angle, height: heightOf(q) };
+      await post('runs', { ...params, focus: box, parts: sendParts(q ? [q, ...rest] : rest), name: q ? `${name}, ${spotName(spot)}` : `Without ${name}`, group: { ...group, spot } });
+    }
+  } catch (e) { partNote(e.message); }
+  groupId = group.id; runId = null;
+  await poll();
+  $('trGo').disabled = false;
+};
+$('run').onclick = async () => {
+  const params = testParams();
+  if (!params) return;
   $('run').disabled = true;
   try {
-    const r = await post('runs', {
-      model: modelId, name: $('name').value.trim(), rotation: rotation(), scale, speed: sp, density: n('rho'), kind, quality,
-      ground: grounded(), moving_ground: $('moving').checked, clearance: grounded() ? n('gap') / 1000 : 0,
-      wheels: wheelMode === 'none' ? null : V.wheelList(), wheels_own: wheelMode === 'own', focus: box,
-      pitch: n('pitch'), yaw: n('yaw'), wing_area: kind === 'plane' && n('wing') > 0 ? n('wing') : null });
-    runId = r.id; nameTouched = false; suggestName();
+    const r = await post('runs', params);
+    groupId = null; runId = r.id; nameTouched = false; suggestName();
     await poll();
   } catch (e) { $('runError').textContent = e.message; } finally { $('run').disabled = false; }
 };
@@ -591,9 +779,74 @@ function figures(r) {
 const rho = r => r.params.density || 1.225;
 const mph = r => `${fmt(r.params.speed / 0.44704)} mph (${fmt(r.params.speed)} m/s)`;
 
+const spotName = s => `${Math.round(s.height * 1000).toLocaleString('en-US')} mm up${s.angle ? `, ${+s.angle.toFixed(1)}°` : ''}`;
+/** The tests of one part in several spots, best first. */
+function ranking(id) {
+  const box = $('one'), rs = state.runs.filter(r => r.group?.id === id).sort((a, b) => a.created - b.created), g = rs[0].group;
+  const bare = rs.find(r => !r.group.spot), car = bare?.params.ground, busy = rs.filter(r => /queued|running/.test(r.status));
+  const nums = r => {
+    const ax = axles(r), q = r.result, A = q.drag_n / q.cd;
+    return { drag: q.drag_n, lift: q.lift_n, front: ax?.[0].lift ?? 0, rear: ax?.[1].lift ?? 0, dragOff: q.cd_wobble * A, liftOff: (q.cl_wobble || 0) * A };
+  };
+  box.replaceChildren(el('h2', { textContent: g.name }));
+  const tried = rs.filter(r => r.group.spot), done = bare?.status === 'done' ? tried.filter(r => r.status === 'done') : [];
+  if (busy.length) {
+    const stop = el('button', { className: 'link', textContent: 'Stop them all' });
+    // The waiting ones first, so the next doesn't start
+    stop.onclick = async () => { for (const r of [...busy].reverse()) await post(`runs/${r.id}/cancel`); poll(); };
+    box.append(el('p', { className: 'hint' }, `${rs.length - busy.length} of ${rs.length} tests finished. `, stop));
+  }
+  if (!done.length) {
+    if (!busy.length) box.append(el('p', { className: 'error', textContent: bare?.status === 'done' ? 'None of the spots finished.' : 'The test without the part didn\'t finish, so there\'s nothing to compare with.' }));
+    else box.append(el('p', { className: 'hint', textContent: 'The ranking starts once the model without the part and the first spot are done.' }));
+  } else {
+    const all = done.map(r => ({ r, ...P.change(nums(r), nums(bare)) })), goals = Object.entries(P.GOALS).filter(([k]) => car ? k === 'down' || k === 'save' || k === 'worth' || axles(bare) : k === 'down' || k === 'save');
+    if (!goals.some(([k]) => k === goal)) goal = 'down';
+    const pick = el('select', { ariaLabel: 'Rank by' }, ...goals.map(([k, v]) => new Option(v[0], k, false, k === goal)));
+    pick.onchange = () => { goal = pick.value; ranking(id); };
+    const list = P.rank(all, goal), best = list[0], sign = x => `${x < 0 ? '−' : '+'}${fmt(Math.abs(x))}`;
+    const mid = goal === 'rear' || goal === 'front' ? goal : 'down', cells = s => [`${sign(s[mid])}`, `${sign(s.drag)}`];
+    const say = `${best.down < 0 ? 'takes off' : 'adds'} ${fmt(Math.abs(best.down))} N of downforce and ${best.drag < 0 ? 'cuts ' : best.down < 0 ? 'adds ' : ''}${fmt(Math.abs(best.drag))} N of drag`;
+    const where = r => { const s = r.group.spot, xs = new Set(tried.map(q => q.group.spot.x.toFixed(4))); return { a: spotName(s), b: xs.size > 1 ? along(s, tried) : '' }; };
+    box.append(el('label', { className: 'field' }, 'Rank by', pick),
+      el('p', {}, el('b', { textContent: `${list.length > 1 ? 'Best' : 'At'}${busy.length && list.length > 1 ? ' so far' : ''}${list.length > 1 ? ':' : ''} ${spotName(best.r.group.spot)}.` }), ` It ${say}.`));
+    const table = el('table', { className: 'spots' }, el('tr', {}, el('th', { textContent: 'Spot' }), el('th', { textContent: { rear: 'Down on rear, N', front: 'Down on front, N' }[mid] || 'Downforce, N' }), el('th', { textContent: 'Drag, N' })));
+    for (const [i, s] of list.entries()) {
+      const { a, b } = where(s.r), open = el('button', { textContent: a, title: 'Open this test' });
+      open.onclick = () => selectRun(s.r.id);
+      const note = [b, s.tie ? 'too close to call' : ''].filter(Boolean).join(', '), [d, w] = cells(s);
+      table.append(el('tr', { className: i ? '' : 'top' }, el('td', {}, open, note ? el('small', { textContent: note }) : ''), el('td', { textContent: d }), el('td', { textContent: w })));
+    }
+    box.append(table);
+    const use = el('button', { className: 'wide', textContent: list.length > 1 ? 'Use the best spot' : 'Use this spot', disabled: bare.model !== modelId || !partModel(g.part) });
+    use.onclick = () => {
+      const { x, y, z, angle } = best.r.group.spot, p = parts.find(q => q.id === g.part);
+      if (!p?.rot) return;
+      Object.assign(p, { x, y, z, angle, on: true }); sel = p.id;
+      for (const k of 'ZXA') $('tr' + k).value = '1';
+      loadParts(); showSetup(); drawPartList(); remember();
+    };
+    box.append(use, el('p', { className: 'hint', style: 'margin-top:8px', textContent: 'Everything is compared with the same test without the part. A height is to the middle of the part.' }));
+  }
+  const bad = rs.filter(r => /failed|cancelled/.test(r.status));
+  if (bad.length) box.append(el('p', { className: 'hint', textContent: `${bad.length} didn't finish${bad.find(r => r.error) ? `: ${bad.find(r => r.error).error}` : '.'}` }));
+  if (bare?.status === 'done') { const open = el('button', { className: 'link', textContent: 'Open the test without the part' }); open.onclick = () => selectRun(bare.id); box.append(open); }
+}
+/** Where a spot is along the car, next to the others that were tried. */
+function along(s, tried) {
+  const xs = tried.map(q => q.group.spot.x), mid = (Math.min(...xs) + Math.max(...xs)) / 2, d = Math.round((s.x - mid) * 1000);
+  return Math.abs(d) < 1 ? 'middle' : `${Math.abs(d)} mm ${d < 0 ? 'forward' : 'back'}`;
+}
+
 function results(r) {
   const box = $('one');
+  if (!r && groupId) return void ranking(groupId);
   box.replaceChildren();
+  if (r?.group) {
+    const up = el('button', { className: 'link', textContent: '← All spots' });
+    up.onclick = () => { groupId = r.group.id; showSetup(); };
+    box.append(up);
+  }
   if (!r) return void box.append(el('h2', { textContent: 'Results' }),
     el('p', { className: 'hint', textContent: 'Press Measure drag and the results show up here.' }));
   const nm = el('input', { value: r.name, maxLength: 80, ariaLabel: 'Test name' });
@@ -623,8 +876,12 @@ function results(r) {
     row('Frontal area', `${fmt(q.frontal_area)} m²`);
   }
   row('Drag area (Cd × area)', `${fmt(f.area)} m²`);
-  if (q.spot_drag_n != null) {
-    const give = x => x > 0.05 ? ` ±${fmt(x, 2)}` : '';
+  const give = x => x > 0.05 ? ` ±${fmt(x, 2)}` : '';
+  if (q.part_drag_n != null) {
+    const own = r.params.parts.length > 1 ? 'parts' : 'part';
+    row(`Drag of the ${own}`, `${fmt(Math.abs(q.part_drag_n))} N${q.part_drag_n < 0 ? ' forward' : ''}${give(q.part_drag_wobble)}`);
+    row(`${q.part_lift_n < 0 ? 'Downforce' : 'Lift'} of the ${own}`, `${fmt(Math.abs(q.part_lift_n))} N${give(q.part_lift_wobble)}`);
+  } else if (q.spot_drag_n != null) {
     row('Drag inside the focus box', `${fmt(Math.abs(q.spot_drag_n))} N${q.spot_drag_n < 0 ? ' forward' : ''}${give(q.spot_drag_wobble)}`);
     row(`${q.spot_lift_n < 0 ? 'Downforce' : 'Lift'} inside the focus box`, `${fmt(Math.abs(q.spot_lift_n))} N${give(q.spot_lift_wobble)}`);
   }
@@ -636,7 +893,7 @@ function results(r) {
   const warn = [];
   if (!q.steady) warn.push(`The airflow never fully settled. Drag was still moving by about ±${(f.wob * 100).toFixed(1)}%, so treat small differences with care.`);
   if (q.reynolds < 1e5) warn.push('This is small or slow enough that real air may flow more smoothly than the test assumes. Expect less accurate numbers.');
-  if (r.params.focus) warn.push('This was a focused test. Trust the difference between two tests with the same box more than the total, because the rest of the model was done roughly.');
+  if (r.params.focus || r.params.parts?.length) warn.push('This was a focused test. Trust the difference between two tests with the same box more than the total, because the rest of the model was done roughly.');
   else if (r.params.quality === 'quick') warn.push('Quick quality is only a rough answer.');
   if (f.plane && !r.params.wing_area) warn.push('Cd and Cl use the whole area seen from above. Enter the wing area to match published figures.');
   if (warn.length) box.append(el('div', { className: 'warnbox' }, ...warn.map((w, i) =>
@@ -676,7 +933,7 @@ function compare() {
   if (metric === 'drag' && new Set(rs.map(r => r.params.speed.toFixed(2))).size > 1) w.push('These ran at different speeds. Compare drag area instead.');
   if (/drag|lift/.test(metric) && new Set(rs.map(rho)).size > 1) w.push('These ran in air of different density, which changes the forces. Compare drag area to judge the shapes alone.');
   if (new Set(rs.map(r => r.params.quality)).size > 1) w.push('These ran at different quality settings, which shifts the numbers. Rerun them at the same one.');
-  if (new Set(rs.map(r => r.params.focus ? 'box' : '')).size > 1) w.push('Only some of these used a focus box, which shifts the numbers. Rerun them the same way.');
+  if (new Set(rs.map(r => r.params.focus || r.params.parts?.length ? 'box' : '')).size > 1) w.push('Only some of these used a focus box, which shifts the numbers. Rerun them the same way.');
   if (new Set(rs.map(r => r.params.ground)).size > 1) w.push('Some of these ran on a road and some in open air.');
   if (w.length) box.append(el('div', { className: 'warnbox', textContent: w.join(' ') }));
 }
@@ -715,7 +972,7 @@ let lastDraw = '';
 function render() {
   const m = state.models.find(x => x.id === modelId);
   $('after').hidden = $('repair').hidden = !(m && (m.status === 'ready' || m.version));
-  document.querySelector('.samples').hidden = state.models.length > 0;
+  document.querySelector('.samples').hidden = state.models.some(x => x.role !== 'part');
   $('empty').hidden = !!(m || shown);
   if (m) {
     if (m.status === 'failed') notice(m.error, 'bad');
@@ -747,15 +1004,28 @@ function render() {
   }
 
   // Rebuilding lists every poll would steal focus, so only do it on change
-  const key = JSON.stringify([state.models.map(x => [x.id, x.name, x.status]), state.runs.map(r => [r.id, r.name, r.status]), modelId, runId, [...picked]]);
+  const key = JSON.stringify([state.models.map(x => [x.id, x.name, x.status]), state.runs.map(r => [r.id, r.name, r.status]), modelId, runId, groupId, [...picked]]);
   if (key === lastDraw) return;
   lastDraw = key;
-  $('models').replaceChildren(...[...state.models].sort((a, b) => b.created - a.created).map(x =>
+  $('models').replaceChildren(...state.models.filter(x => x.role !== 'part').sort((a, b) => b.created - a.created).map(x =>
     item(x.name, x.status === 'ready' ? '' : x.status === 'failed' ? 'failed' : 'preparing', x.id === modelId,
       () => selectModel(x.id), () => remove('models/' + x.id, x.name))));
-  const done = [...state.runs].sort((a, b) => b.created - a.created);
+  drawPartList();
+  const done = [...state.runs].sort((a, b) => b.created - a.created), sets = new Set();
   $('testsHint').textContent = done.length ? 'Tick two or more to compare them.' : 'No tests yet.';
-  $('runs').replaceChildren(...done.map(r => {
+  $('runs').replaceChildren(...done.flatMap(r => {
+    if (r.group) {            // one line for the whole set
+      const id = r.group.id, all = done.filter(q => q.group?.id === id), left = all.filter(q => /queued|running/.test(q.status)).length;
+      if (sets.has(id)) return [];
+      sets.add(id);
+      return [item(r.group.name, left ? `${all.length - left} of ${all.length}` : `${all.length - 1} spot${all.length > 2 ? 's' : ''}`, groupId === id || all.some(q => q.id === runId), () => { groupId = id; showSetup(); }, async () => {
+        if (left) return alert('Stop these tests before deleting them.');
+        if (!confirm(`Delete all ${all.length} tests of "${r.group.name}"? This can't be undone.`)) return;
+        try { for (const q of all) await api('runs/' + q.id, { method: 'DELETE' }); } catch (e) { alert(e.message); }
+        if (groupId === id) groupId = null;
+        poll();
+      })];
+    }
     const li = item(r.name, r.status === 'done' ? `${fmt(r.result.drag_n)} N` : r.status, r.id === runId,
       () => selectRun(r.id), () => remove('runs/' + r.id, r.name));
     const c = el('input', { type: 'checkbox', checked: picked.has(r.id), disabled: r.status !== 'done', ariaLabel: 'Compare ' + r.name });
@@ -777,10 +1047,12 @@ async function poll() {
     if (modelId && !state.models.some(m => m.id === modelId)) { modelId = modelVer = null; }
     if (runId && !state.runs.some(r => r.id === runId)) { runId = shown = null; preview(true); }
     for (const id of [...picked]) if (!state.runs.some(r => r.id === id)) picked.delete(id);
+    if (groupId && !state.runs.some(r => r.group?.id === groupId)) groupId = null;
+    parts = parts.filter(p => partModel(p.id));
     render();
-    loadModel();
+    loadModel(); loadParts();
     for (const r of state.runs) {
-      if (r.status === 'done' && was[r.id] && was[r.id] !== 'done' && (runId === r.id || !runId)) {
+      if (r.status === 'done' && was[r.id] && was[r.id] !== 'done' && (runId === r.id || !runId && !r.group && !groupId)) {
         // Don't pull the view away from something being done in it: the back button leads there
         if (live || starting || arranging || V.dragging()) { remind(r.id); backButton(); } else selectRun(r.id);
       }
@@ -791,6 +1063,6 @@ async function poll() {
 }
 syncPanel();
 poll().then(() => {
-  const last = [...state.models].filter(m => m.status === 'ready').sort((a, b) => b.created - a.created)[0];
+  const last = [...state.models].filter(m => m.status === 'ready' && m.role !== 'part').sort((a, b) => b.created - a.created)[0];
   if (last && !modelId) selectModel(last.id);
 });

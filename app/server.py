@@ -67,6 +67,10 @@ def load_all():
                 if m["status"] in ("working", "queued", "running"):
                     m.update(status="failed", error="The app was closed before this finished.")
                     save(mf.parent, m)
+                if store is models and m["status"] == "ready" and "mid" not in m:      # from before parts were added
+                    v = np.load(mf.parent / "mesh.npz")["v"]
+                    m["mid"] = ((v.max(0) + v.min(0)) / 2).tolist()
+                    save(mf.parent, m)
                 store[m["id"]] = m
             except (ValueError, KeyError, OSError):
                 print("Skipping unreadable", mf)
@@ -96,7 +100,7 @@ def import_worker():
                 fh.write(np.array([len(v), len(f)], np.uint32).tobytes())
                 fh.write((v - c).astype(np.float32).tobytes())
                 fh.write(f.astype(np.uint32).tobytes())
-            m.update(status="ready", report=rep, options=opts, error=None, version=m.get("version", 0) + 1)
+            m.update(status="ready", report=rep, mid=c.tolist(), options=opts, error=None, version=m.get("version", 0) + 1)
         except geo.GeometryError as e:
             m.update(status="failed", error=str(e))
         except MemoryError:
@@ -120,7 +124,8 @@ def run_worker():
         folder = RUNS / rid
         try:
             d = np.load(MODELS / r["model"] / "mesh.npz")
-            sim = foam.Run(folder, d["v"], d["f"], r["params"])
+            parts = [(m["v"], m["f"], q) for q in r["params"].get("parts") or [] for m in [np.load(MODELS / q["model"] / "mesh.npz")]]
+            sim = foam.Run(folder, d["v"], d["f"], r["params"], parts=parts)
             with lock:
                 live[rid] = sim
             r["result"] = sim.execute()
@@ -184,21 +189,58 @@ def clean_focus(d):
     return dict(min=a.tolist(), max=b.tolist())
 
 
-def clean_params(d):
-    rot = np.array(d.get("rotation"), dtype=float)
+def clean_rotation(d):
+    try:
+        rot = np.array(d.get("rotation"), dtype=float)
+    except (TypeError, ValueError):
+        raise Bad("The model's rotation isn't valid.")
     if rot.shape != (3, 3) or not np.allclose(rot @ rot.T, np.eye(3), atol=1e-4) or np.linalg.det(rot) < 0:
         raise Bad("The model's rotation isn't valid.")
+    return rot.tolist()
+
+
+def clean_parts(d):
+    """Up to 16 separate parts: which one, and how it sits in the tunnel, in metres. flip: its mirror image."""
+    out = []
+    for q in (d.get("parts") or [])[:16]:
+        if not isinstance(q, dict):
+            raise Bad("The part's position isn't valid.")
+        m = get(models, q.get("model"))
+        if m["status"] != "ready":
+            raise Bad(f"{m['name']} isn't ready yet.", 409)
+        try:
+            at = [float(x) for x in q["at"]]
+        except (KeyError, TypeError, ValueError):
+            raise Bad("The part's position isn't valid.")
+        if len(at) != 3 or not np.isfinite(at).all() or max(map(abs, at)) > 1e4:
+            raise Bad("The part's position isn't valid.")
+        out.append(dict(model=m["id"], name=m["name"], rotation=clean_rotation(q), scale=num(q, "scale", 1e-7, 1e5), at=at, flip=bool(q.get("flip"))))
+    return out
+
+
+def clean_group(g):
+    """Tests of the same part in different spots belong together. spot: None for the one without the part."""
+    if not g:
+        return None
+    if not isinstance(g, dict) or not re.fullmatch(r"[0-9a-z]{4,20}", str(g.get("id"))):
+        raise Bad("That set of tests isn't valid.")
+    s = g.get("spot")
+    spot = {k: num(s, k, -1e4, 1e4) for k in ("x", "y", "z", "angle", "height")} if isinstance(s, dict) else None
+    return dict(id=g["id"], name=str(g.get("name") or "Spots")[:80], part=str(g.get("part") or "")[:20], spot=spot)
+
+
+def clean_params(d):
     if d.get("quality") not in foam.QUALITY:
         raise Bad("Unknown quality setting.")
     if d.get("kind") not in ("car", "plane", "other"):
         raise Bad("Unknown vehicle type.")
     wing = d.get("wing_area")
-    return dict(rotation=rot.tolist(), quality=d["quality"], kind=d["kind"],
+    return dict(rotation=clean_rotation(d), quality=d["quality"], kind=d["kind"],
                 scale=num(d, "scale", 1e-7, 1e5), speed=num(d, "speed", 0.5, 100),
                 density=num(d, "density", 0.05, 10, foam.RHO),
                 clearance=num(d, "clearance", 0, 100, 0), ground=bool(d.get("ground")),
                 moving_ground=bool(d.get("moving_ground", True)),
-                wheels=clean_wheels(d) if d.get("ground") else [], wheels_own=bool(d.get("wheels_own")), focus=clean_focus(d),
+                wheels=clean_wheels(d) if d.get("ground") else [], wheels_own=bool(d.get("wheels_own")), focus=clean_focus(d), parts=clean_parts(d),
                 pitch=num(d, "pitch", -90, 90, 0), yaw=num(d, "yaw", -180, 180, 0),
                 wing_area=num(d, "wing_area", 1e-8, 1e6) if wing else None)
 
@@ -300,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
                     rs.append(r)
                 return self.reply({"models": list(models.values()), "runs": rs, "app": "air-drag", "build": build()})
         if key == ("POST", "models", 1):
-            return self.upload(query.get("name", ["model"])[0], bool(query.get("fill")))
+            return self.upload(query.get("name", ["model"])[0], bool(query.get("fill")), "part" if query.get("part") else None)
         if key == ("POST", "samples", 1):
             return self.sample(self.body().get("name"))
         if p[0] == "models" and len(p) >= 2:
@@ -332,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
             if m["status"] != "ready":
                 raise Bad("This model isn't ready yet.", 409)
             r = dict(id=secrets.token_hex(5), model=m["id"], name=str(d.get("name") or m["name"])[:80],
-                     params=clean_params(d), created=time.time(), status="queued")
+                     params=clean_params(d), group=clean_group(d.get("group")), created=time.time(), status="queued")
             (RUNS / r["id"]).mkdir()
             save(RUNS / r["id"], r)
             with lock:
@@ -369,9 +411,9 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def busy(mid):
         with lock:
-            return any(r["model"] == mid and r["status"] in ("queued", "running") for r in runs.values())
+            return any(r["status"] in ("queued", "running") and mid in (r["model"], *(q["model"] for q in r["params"].get("parts") or [])) for r in runs.values())
 
-    def add_model(self, name, ext, fill, opts=None):
+    def add_model(self, name, ext, fill, opts=None, role=None):
         mid = secrets.token_hex(5)
         folder = MODELS / mid
         folder.mkdir()
@@ -381,14 +423,14 @@ class Handler(BaseHTTPRequestHandler):
             shutil.rmtree(folder, ignore_errors=True)
             raise
         m = dict(id=mid, name=name[:80] or "Model", created=time.time(), status="working",
-                 stage="Waiting", progress=0)
+                 stage="Waiting", progress=0, role=role)
         save(folder, m)
         with lock:
             models[mid] = m
         imports.put((mid, opts or {}))
         self.reply(m)
 
-    def upload(self, name, patch=False):
+    def upload(self, name, patch=False, role=None):
         name = re.sub(r"[\x00-\x1f<>:\"/\\|?*]", "", name)
         stem, ext = os.path.splitext(name)
         ext = ext.lower()
@@ -408,13 +450,13 @@ class Handler(BaseHTTPRequestHandler):
                         raise ConnectionError("upload interrupted")
                     fh.write(b)
                     left -= len(b)
-        self.add_model(stem, ext, fill, {"fill": True} if patch else None)
+        self.add_model(stem, ext, fill, {"fill": True} if patch else None, role)
 
     def sample(self, name):
         import samples
         if name not in samples.SAMPLES:
             raise Bad("Unknown sample.", 404)
-        self.add_model(name, ".stl", lambda p: samples.SAMPLES[name]().export(p))
+        self.add_model(name, ".stl", lambda p: samples.SAMPLES[name]().export(p), role="part" if name == "Simple wing" else None)
 
 
 in_job = False

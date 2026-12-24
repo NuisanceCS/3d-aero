@@ -60,6 +60,17 @@ def wing(span, root, tip, t=0.12, sweep=0.0, at=(0, 0, 0), vertical=False):
     return _rings(rings)
 
 
+def spoiler(chord=0.25, span=1.4, camber=0.06, t=0.12):
+    """A car's rear wing with end plates. It's an aircraft wing upside down, so it pushes down."""
+    x = (1 - np.cos(np.linspace(0, np.pi, 40))) / 2
+    half = 5 * t * (0.2969 * np.sqrt(x) - 0.126 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1015 * x**4)
+    mid = -camber * np.where(x < 0.4, (0.8 * x - x**2) / 0.16, (0.2 + 0.8 * x - x**2) / 0.36)
+    p = np.concatenate([np.column_stack([x, mid + half]), np.column_stack([x, mid - half])[:0:-1]]) * chord
+    blade = _rings([np.column_stack([p[:, 0] - chord / 2, np.full(len(p), y), p[:, 1]]) for y in np.linspace(-span / 2, span / 2, 15)])
+    plates = [trimesh.creation.box((1.2 * chord, 0.008, 0.6 * chord)).apply_translation((0, s * span / 2, -0.1 * chord)) for s in (-1, 1)]
+    return _union([blade, *plates])
+
+
 def car():
     body = _extrude_y([(-2.0, .22), (-2.05, .45), (-1.95, .68), (-0.95, .88), (-0.35, 1.3), (0.55, 1.34),
                        (1.35, 1.02), (2.0, .96), (2.05, .5), (1.9, .25)], 1.7)
@@ -107,4 +118,4 @@ def ahmed(slant=25):
     return m.apply_translation((0, 0, 0.05))
 
 
-SAMPLES = {"Simple car": car, "Simple plane": plane}
+SAMPLES = {"Simple car": car, "Simple plane": plane, "Simple wing": spoiler}

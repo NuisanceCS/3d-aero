@@ -84,6 +84,32 @@
     </div>
   </section>
 
+  <section id="partSec">
+    <h2>Parts</h2>
+    <button id="pickPart" class="wide">Add a part</button>
+    <input id="partFile" type="file" hidden accept=".stl,.obj,.ply,.glb,.gltf,.3mf,.off,.step,.stp">
+    <p id="partNote" class="hint"></p>
+    <ul id="partList" class="list"></ul>
+    <div id="partOpts" hidden>
+      <p class="hint">Drag the part in the view to move it.</p>
+      <label class="field"><span id="ptZName">Height above the road</span><span class="unit"><input id="ptZ" type="number" step="5"><i>mm</i></span></label>
+      <label class="field"><span id="ptXName">Ahead of the tail</span><span class="unit"><input id="ptX" type="number" step="5"><i>mm</i></span></label>
+      <label class="field"><span>Off center</span><span class="unit"><input id="ptY" type="number" step="5"><i>mm</i></span></label>
+      <label class="field"><span>Angle, tail up</span><span class="unit"><input id="ptA" type="number" step="1" min="-90" max="90"><i>°</i></span></label>
+      <label class="field"><span>Width</span><span class="unit"><input id="ptW" type="number" step="5" min="1"><i>mm</i></span></label>
+      <label class="check"><input id="ptM" type="checkbox"> One on each side</label>
+      <div class="row trio"><button id="ptSpin" title="Turn it a quarter to the side">Spin 90°</button><button id="ptRoll" title="Roll it a quarter sideways">Roll 90°</button><button id="ptTip" title="Tip it a quarter forwards">Tip 90°</button></div>
+      <button id="ptTail" class="wide">Put it above the tail</button>
+      <h3>Find the best spot</h3>
+      <div class="tries"><span></span><span>Try</span><span>Apart</span>
+        <span>Heights</span><select id="trZ" aria-label="How many heights"><option>1</option><option selected>3</option><option>5</option></select><span class="unit"><input id="trZs" type="number" min="1" step="10" value="100" aria-label="Distance between heights"><i>mm</i></span>
+        <span>Forward and back</span><select id="trX" aria-label="How many places along the car"><option selected>1</option><option>3</option><option>5</option></select><span class="unit"><input id="trXs" type="number" min="1" step="10" value="100" aria-label="Distance between places along the car"><i>mm</i></span>
+        <span>Angles</span><select id="trA" aria-label="How many angles"><option selected>1</option><option>3</option><option>5</option></select><span class="unit"><input id="trAs" type="number" min="0.5" step="1" value="4" aria-label="Difference between angles"><i>°</i></span></div>
+      <p id="trNote" class="hint"></p>
+      <button id="trGo" class="wide play"></button>
+    </div>
+  </section>
+
   <section>
     <h2>Size</h2>
     <label class="field"><span>Length</span>
@@ -123,7 +149,7 @@
       <button data-v="quick">Quick</button><button data-v="standard">Standard</button><button data-v="fine">Fine</button>
     </div>
     <p id="qualityNote" class="hint"></p>
-    <label class="check"><input type="checkbox" id="focus"> Focus on one part</label>
+    <label class="check" id="focusRow"><input type="checkbox" id="focus"> Focus on one part</label>
     <p id="focusNote" class="hint" hidden></p>
   </section>
 

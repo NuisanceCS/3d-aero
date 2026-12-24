@@ -74,6 +74,14 @@ def place(v, f, scale, rot, ground, clearance):
     return q
 
 
+def place_part(v, f, q):
+    """A separate part, put where it goes in the tunnel. "at" is where its middle ends up."""
+    p = (v - (v.max(0) + v.min(0)) / 2) * q["scale"]
+    if q.get("flip"):            # the mirror image, for the other side of the car
+        p, f = p * [1, -1, 1], f[:, ::-1]
+    return p @ np.asarray(q["rotation"], float).T + q["at"], f
+
+
 def wheel_mesh(w):
     """One hollow wheel as closed solids: tyre with its barrel, hub, spokes. Same shape as wheelMesh in wheels.js."""
     c, (ax, ay, _), r, W, rim, side = np.asarray(w["c"], float), w["axis"], w["r"], w["w"], w["rim"], w["side"]
@@ -123,7 +131,7 @@ def wheel_faces(v, f, w):
 
 def plan(v, f, quality, ground, half=False, focus=None):
     """Tunnel size and cell sizes for this model. half: only the y > 0 side is simulated.
-    focus: a box (low corner, high corner) that gets the detail, while the rest is done as in a Quick test."""
+    focus: a box (low corner, high corner) that gets the detail, while the rest is done as in a Quick test, or Standard if quality is fine."""
     lo, hi = v.min(0), v.max(0)
     size = hi - lo
     area = geo.frontal_area(v, f)
@@ -140,7 +148,7 @@ def plan(v, f, quality, ground, half=False, focus=None):
     z1 = hi[2] + side
 
     # Mesh size is dominated by cells near the skin, so work back from that
-    ds = math.sqrt(skin * (0.5 if half else 1) * 20 / QUALITY[quality if focus is None else "quick"]["cells"])
+    ds = math.sqrt(skin * (0.5 if half else 1) * 20 / QUALITY[quality if focus is None else "standard" if quality == "fine" else "quick"]["cells"])
     ds = min(ds, sa / 12)
     more = 0
     if focus is not None:
@@ -191,16 +199,18 @@ def air_grid(p):
 
 
 def write_case(case: Path, v, f, p, speed, ground, moving, iters, cores, rho=RHO, wheels=(), part=None, inner=()):
-    """part: which wheel each face belongs to, or -1 for the body. One past the last wheel: the spot in focus. inner: points inside the body that air mustn't reach."""
+    """part: which wheel each face belongs to, or -1 for the body. One past the last wheel: the spot in focus. Two past: a separate part. inner: points inside the body that air mustn't reach."""
     for d in ("constant/triSurface", "system", "0.orig"):
         (case / d).mkdir(parents=True, exist_ok=True)
     part = np.full(len(f), -1) if part is None else part
-    names = ["body"] + [f"wheel{k}" for k in range(len(wheels))]
-    spot = bool((part == len(wheels)).any())
-    if spot:
-        names.append("bodyspot")
-    for k, name in enumerate(names):
-        geo.write_stl(case / f"constant/triSurface/{name}.stl", v, f[part == k - 1], name)
+    ids = {"body": -1, **{f"wheel{k}": k for k in range(len(wheels))}}
+    for k, name in enumerate(("bodyspot", "bodypart")):
+        if (part == len(wheels) + k).any():
+            ids[name] = len(wheels) + k
+    names = list(ids)
+    close_up = [m for m in names if m in ("bodyspot", "bodypart")]
+    for name, k in ids.items():
+        geo.write_stl(case / f"constant/triSurface/{name}.stl", v, f[part == k], name)
 
     def w(rel, cls, text):
         (case / rel).write_text(_head(cls, Path(rel).name) + text, encoding="ascii", newline="\n")
@@ -231,6 +241,9 @@ boundary (
     if p["focus"] is not None:           # the air around the spot, reaching a bit behind it
         a, b = p["focus"]
         near = f"min {_vec(a - 0.05 * (b - a))}; max {_vec(b + [0.5, 0.05, 0.05] * (b - a))};"
+    # Cell size on flat and curved surfaces, as halvings of the largest cell
+    level = {m: {"body": (n, n + 2), "bodyspot": (n + deep, n + deep + 1),
+                 "bodypart": (n + deep + p.get("part", 0), n + deep + p.get("part", 0) + 1)}.get(m, (n + 2, n + 2)) for m in names}
     w("system/snappyHexMeshDict", "dictionary", f"""
 castellatedMesh true; snap true; addLayers true;
 geometry {{
@@ -242,8 +255,8 @@ castellatedMeshControls {{
   maxLocalCells 4000000; maxGlobalCells 12000000; minRefinementCells {iters};
   maxLoadUnbalance 0.1; nCellsBetweenLevels 3; resolveFeatureAngle 18;
   allowFreeStandingZoneFaces true;
-  features ( {" ".join(f'{{ file "{m}.eMesh"; level {n + deep if m == "bodyspot" else n}; }}' for m in names)} );
-  refinementSurfaces {{ {" ".join(f"{m} {{ level ({n + deep if m == 'bodyspot' else n if m == 'body' else n + 2} {n + deep + 1 if m == 'bodyspot' else n + 1 if m == 'body' and deep else n + 2}); patchInfo {{ type wall; }} }}" for m in names)} }}
+  features ( {" ".join(f'{{ file "{m}.eMesh"; level {level[m][0] if m in close_up else n}; }}' for m in names)} );
+  refinementSurfaces {{ {" ".join(f"{m} {{ level ({level[m][0]} {level[m][1]}); patchInfo {{ type wall; }} }}" for m in names)} }}
   refinementRegions {{
     near {{ mode inside; levels ((1e15 {max(1, n - 2)})); }}
     wake {{ mode inside; levels ((1e15 {max(1, n - 3)})); }}
@@ -282,7 +295,7 @@ mergeTolerance 1e-6;
 {{ name rimSet{k}; type cellSet; action new; source cylinderToCell; p1 {end(q, -1)}; p2 {end(q, 1)}; radius {zone(q):.6g}; }}
 {{ name rim{k}; type cellZoneSet; action new; source setToCellZone; set rimSet{k}; }}""" for k, q in enumerate(wheels)) + "\n);\n")
         w("constant/MRFProperties", "dictionary", "".join(f"""
-rim{k} {{ cellZone rim{k}; active yes; nonRotatingPatches (body{' bodyspot' if spot else ''}); origin {_vec(q['c'])}; axis {_vec(q['axis'])}; omega {-speed / q['r']:.9g}; }}
+rim{k} {{ cellZone rim{k}; active yes; nonRotatingPatches ({' '.join(['body', *close_up])}); origin {_vec(q['c'])}; axis {_vec(q['axis'])}; omega {-speed / q['r']:.9g}; }}
 """ for k, q in enumerate(wheels)))
     w("system/decomposeParDict", "dictionary",
       f"numberOfSubdomains {cores}; method hierarchical;\n"
@@ -311,7 +324,8 @@ writePrecision 8; timeFormat general; timePrecision 6; runTimeModifiable false;
 functions {{
   forces {{ type forces; libs (forces); patches ("body.*" "wheel.*"); rho rhoInf; rhoInf {rho};
     CofR (0 0 0); writeControl timeStep; writeInterval 1; log false; }}
-  {f'spot {{ type forces; libs (forces); patches (bodyspot); rho rhoInf; rhoInf {rho}; CofR (0 0 0); writeControl timeStep; writeInterval 1; log false; }}' if spot else ''}
+  {"".join(f"{k} {{ type forces; libs (forces); patches ({m}); rho rhoInf; rhoInf {rho}; CofR (0 0 0); writeControl timeStep; writeInterval 1; log false; }} "
+           for k, m in (("spot", " ".join(close_up)), ("piece", "bodypart")) if (close_up if k == "spot" else "bodypart" in close_up))}
   stopper {{ type abort; libs (utilityFunctionObjects); file "<case>/STOP"; action writeNow; }}
   yPlus {{ type yPlus; libs (fieldFunctionObjects); writeFields false; writeControl onEnd; }}
   skin {{ type surfaces; libs (sampling); writeControl onEnd; fields (p); interpolationScheme cellPoint;
@@ -568,10 +582,11 @@ def export_view(case: Path, out: Path, speed, half=False, air=None):
 class Run:
     """One test. Call execute() from a worker thread; read status from any thread."""
 
-    def __init__(self, folder: Path, v, f, params, cores=CORES):
+    def __init__(self, folder: Path, v, f, params, cores=CORES, parts=()):
+        """parts: separate parts on the model, each as points, triangles and where it goes (see place_part)."""
         self.dir = Path(folder)
         self.case = self.dir / "case"
-        self.v, self.f, self.params, self.cores = v, f, params, cores
+        self.v, self.f, self.params, self.cores, self.parts = v, f, params, cores, parts
         self.stage, self.progress, self.history = "Waiting", 0.0, []
         self._proc = None
         self._cancel = threading.Event()
@@ -630,7 +645,17 @@ class Run:
         f = self.f
         wheels, part, own = [dict(w) for w in P.get("wheels") or []], np.full(len(f), -1), bool(P.get("wheels_own"))
         half = is_symmetric(v, f) and float(P.get("yaw") or 0) == 0
+        extra = None             # separate parts, all together
+        for pv, pf, place_at in self.parts:
+            pv, pf = place_part(pv, pf, place_at)
+            extra = (pv, pf) if extra is None else (np.concatenate([extra[0], pv]), np.concatenate([extra[1], pf + len(extra[0])]))
+        if extra:
+            if ground and extra[0][:, 2].min() < 0:
+                raise SimError("Part of what you added is below the road. Raise it and try again.")
+            half = half and is_symmetric(*extra)
         inner = [] if geo.is_clean(v, f) else geo.hollows(v, f, half)
+        if extra and not geo.is_clean(*extra):
+            inner = [*inner, *geo.hollows(*extra, half)]
         if own:
             for k, w in enumerate(wheels):
                 part[wheel_faces(v, f, w)] = k
@@ -646,11 +671,18 @@ class Run:
         focus = P.get("focus")
         if focus:
             focus = np.array([focus["min"], focus["max"]], float)
+        if extra:                # the detail goes to the parts
+            a, b = extra[0].min(0), extra[0].max(0)
+            pad = 0.02 * (b - a).max()
+            focus = np.array([a - pad, b + pad]) if focus is None else np.array([np.minimum(focus[0], a - pad), np.maximum(focus[1], b + pad)])
+        if focus is not None:
             if half:             # look at the side that's there
                 y = np.abs(focus[:, 1])
                 focus[:, 1] = [0 if focus[0, 1] < 0 < focus[1, 1] else y.min(), y.max()]
         p = plan(v, f, q, ground, half, focus)
+        sunk = 0
         if ground and v[:, 2].min() < p["ds"] * 0.5:
+            sunk = p["ds"] * 0.3
             v[:, 2] -= p["ds"] * 0.3      # press contact patches into the floor
             inner = [q - [0, 0, p["ds"] * 0.3] for q in inner]
             for w in wheels:
@@ -665,7 +697,14 @@ class Run:
             v, case_f, src, inside = geo.carve(v, case_f, *(focus if not half or focus[0, 1] else focus - [[0, 1e9, 0], [0, 0, 0]]))
             part = part[src]
             part[inside & (part < 0)] = len(wheels)
-        spot = bool((part == len(wheels)).any())
+        if extra:                # the tunnel and the cells are chosen without it, so tests with it in other spots compare fairly
+            pv, pf = extra[0] - [0, 0, sunk], extra[1]
+            # About 40 cells along a wing, front to back, gets its lift right to 3%
+            deep = min(np.sort(np.ptp(a, axis=0))[1] for a in (place_part(*q)[0] for q in self.parts))
+            p["part"] = int(np.clip(round(math.log2(p["ds"] / 2 ** p["more"] * 40 / max(deep, 1e-9))), 0, 2))
+            v, case_f, part = np.concatenate([v, pv]), np.concatenate([case_f, pf + len(v)]), np.concatenate([part, np.full(len(pf), len(wheels) + 1)])
+            p["area"], p["planform"] = geo.frontal_area(v, case_f), geo.frontal_area(v[:, [2, 0, 1]], case_f)
+        spot = bool((part >= len(wheels)).any()) and focus is not None
         iters = QUALITY[q]["iters"]
         write_case(self.case, v, case_f, p, speed, ground, bool(P.get("moving_ground", True)),
                    iters, self.cores, rho, wheels, part, inner)
@@ -727,7 +766,7 @@ class Run:
             "drag_pressure_n": float(mean[4]), "drag_friction_n": drag - float(mean[4]),
             "pitch_moment_nm": float(mean[8]),
             "frontal_area": p["area"], "top_area": p["planform"],
-            "cd": drag / qA, "cl": lift / qA, "cd_wobble": wob / qA,
+            "cd": drag / qA, "cl": lift / qA, "cd_wobble": wob / qA, "cl_wobble": float(last[:, 3].std()) / qA,
             "power_w": drag * speed,
             "steady": bool(settled(r[:, 1], r[:, 3], qA)), "steps": len(r),
             "size": p["size"].tolist(), "cells": cells, "half": half, "surface_cell": p["ds"],
@@ -740,6 +779,13 @@ class Run:
             res["spot_drag_n"], res["spot_lift_n"] = float(s[:, 1].mean()), float(s[:, 3].mean())
             res["spot_drag_wobble"], res["spot_lift_wobble"] = float(s[:, 1].std()), float(s[:, 3].std())
             res["spot_last"] = [float(s[-1, 1]), float(s[-1, 3])]
+        if extra:
+            s = read_forces(self.case, half, "piece")[-n:]
+            if not len(s):
+                raise SimError("The part you added is completely inside the model, so no air reaches it.")
+            res["part_drag_n"], res["part_lift_n"] = float(s[:, 1].mean()), float(s[:, 3].mean())
+            res["part_drag_wobble"], res["part_lift_wobble"] = float(s[:, 1].std()), float(s[:, 3].std())
+            res["part_size"] = (extra[0].max(0) - extra[0].min(0)).tolist()
         if focus is not None:
             res["spot_cell"] = p["ds"] / 2 ** p["more"]
         export_view(self.case, self.dir / "view.bin", speed, half, air_grid(p) if ground else None)

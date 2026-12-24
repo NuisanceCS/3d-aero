@@ -10,6 +10,7 @@ import { guessWheels, placeWheels, wheelMesh, ownerOf } from '/wheels.js';
 import { FocusBox } from '/focus.js';
 import { airMap, bestSpot, filled, wingShape } from '/wing.js';
 import { WheelDrag } from '/wheeldrag.js';
+import { PartDrag } from '/partdrag.js';
 
 const dark = matchMedia('(prefers-color-scheme: dark)');
 const still = matchMedia('(prefers-reduced-motion: reduce)');
@@ -68,7 +69,11 @@ export function drawLegend(cv) {
   }
 }
 
+const partMesh = new Map();        // id: { pos, idx, sealed, geo }, kept because big ones are slow to rebuild
+let partsShown = [];
 function clear() {
+  for (const p of partsShown) for (const m of p.meshes) { stage.remove(m); m.material.dispose(); }
+  partsShown = [];
   if (body) stage.remove(body);        // kept, because big models are slow to rebuild
   stage.remove(arranger.group);
   stage.traverse(o => { o.geometry?.dispose(); o.material?.dispose?.(); });
@@ -343,11 +348,80 @@ function axleArrows(axles, box) {
 }
 
 focusBox = new FocusBox({ host: canvas.parentElement, canvas, camera, controls, body: () => body, changed: tellFocus, busy: () => !!live });
+const partDrag = new PartDrag({ host: canvas.parentElement, canvas, camera, controls, parts: () => live ? null : partsShown.filter(p => !p.ghost), body: () => body });
 const wheelDrag = new WheelDrag({ host: canvas.parentElement, canvas, camera, controls, wheels: () => live ? null : wheels?.list, body: () => body });
 /** Let wheels be dragged. fn gets (start, axle, metres along the car, metres inwards) and answers what to say about it. */
 export const onWheels = fn => { wheelDrag.moved = fn; };
-export const dragging = () => !!wheelDrag.drag;
-export function showModel({ rot, scale, onGround, gap, wheel }, refit) {
+/** Let parts be dragged, see PartDrag. */
+export const onParts = fn => { partDrag.moved = fn; };
+export const dragging = () => !!wheelDrag.drag || !!partDrag.drag;
+
+// ---- separate parts, such as a wing
+const M3 = r => new THREE.Matrix4().set(...r[0], 0, ...r[1], 0, ...r[2], 0, 0, 0, 0, 1);
+const across = new THREE.Matrix4().makeScale(1, -1, 1);
+export const hasPart = key => partMesh.has(key);
+export const partPoints = key => partMesh.get(key);
+export function loadPart(key, buf, sealed) {
+  const [nv, nf] = new Uint32Array(buf, 0, 2), pos = new Float32Array(buf, 8, nv * 3), idx = new Uint32Array(buf, 8 + nv * 12, nf * 3);
+  partMesh.set(key, { pos, idx, sealed, geo: creased(pos, idx) });
+}
+/** Where parts end up in the tunnel. Each: { key, turn, scale, at, mirror }, in the car's own frame. A mirrored one gives two. */
+export function placeParts(list) {
+  if (!placed) return [];
+  const { rot, tilt, scale } = placed.car, f = carFrame(rot, scale), lean = M3(tilt), out = [];
+  for (const p of list) for (const flip of p.mirror ? [false, true] : [false]) {
+    const at = [p.at[0], flip ? -p.at[1] : p.at[1], p.at[2]], R = M3(p.turn);
+    if (flip) R.premultiply(across).multiply(across);
+    R.premultiply(lean);
+    const e = R.elements;
+    out.push({ key: p.key, id: p.id, scale: p.scale, flip, at: new THREE.Vector3(...f.back(at)).applyMatrix4(placed.matrix).toArray(),
+      rotation: [0, 1, 2].map(i => [e[i], e[4 + i], e[8 + i]]) });
+  }
+  return out;
+}
+const partMatrix = q => M3(q.rotation).setPosition(...q.at).multiply(new THREE.Matrix4().makeScale(q.scale, q.flip ? -q.scale : q.scale, q.scale));
+/** The box round some placed parts, in the tunnel. */
+export function partBox(list) {
+  const b = new THREE.Box3(), v = new THREE.Vector3();
+  for (const q of list) {
+    const m = partMatrix(q), { pos } = partMesh.get(q.key);
+    for (let i = 0; i < pos.length; i += 3) b.expandByPoint(v.fromArray(pos, i).applyMatrix4(m));
+  }
+  return { min: b.min.toArray(), max: b.max.toArray() };
+}
+/** A move in the tunnel, in the car's own directions. */
+export const inCar = by => [0, 1, 2].map(k => placed.car.tilt.reduce((s, r, i) => s + r[k] * by[i], 0));
+/** The highest point of the car between two places along it, in its own frame. */
+export function topAt(x0, x1) {
+  const f = carFrame(placed.car.rot, placed.car.scale), P = i => f.to([model.pos[i * 3], model.pos[i * 3 + 1], model.pos[i * 3 + 2]]);
+  let top = -Infinity;
+  for (let t = 0; t < model.idx.length; t += 3) {
+    const c = [P(model.idx[t]), P(model.idx[t + 1]), P(model.idx[t + 2])];
+    for (let k = 0; k < 3; k++) {
+      const a = c[k], b = c[(k + 1) % 3], d = b[0] - a[0];
+      if (Math.max(a[0], b[0]) < x0 || Math.min(a[0], b[0]) > x1) continue;
+      for (const x of [x0, x1]) {
+        const u = Math.abs(d) < 1e-9 ? 0 : Math.min(1, Math.max(0, (x - a[0]) / d));
+        top = Math.max(top, a[2] + u * (b[2] - a[2]));
+      }
+    }
+  }
+  return top;
+}
+function drawParts(list) {
+  for (const p of list) {
+    const meshes = placeParts([p]).map(q => {
+      const m = new THREE.Mesh(partMesh.get(p.key).geo, new THREE.MeshStandardMaterial({ roughness: 0.7, side: THREE.DoubleSide,
+        color: p.ghost || p.on ? '#f2b33d' : dark.matches ? '#8fa9c9' : '#8fa8c6', transparent: !!p.ghost, opacity: p.ghost ? 0.22 : 1, depthWrite: !p.ghost }));
+      m.matrixAutoUpdate = false; m.matrix.copy(partMatrix(q)); m.matrixWorldNeedsUpdate = true;
+      stage.add(m);
+      return m;
+    });
+    partsShown.push({ id: p.id, ghost: p.ghost, meshes });
+  }
+}
+/** parts: see placeParts. ghost: only a see-through picture. on: the one picked. base: how the model is turned before any nose-up or side wind. */
+export function showModel({ rot, base, scale, onGround, gap, wheel, parts = [] }, refit) {
   clear();
   const m = measure(rot);
   if (!body) {
@@ -368,7 +442,8 @@ export function showModel({ rot, scale, onGround, gap, wheel }, refit) {
   const box = new THREE.Box3(
     new THREE.Vector3(-m.size[0] / 2 * scale, -m.size[1] / 2 * scale, m.lo[2] * scale + dz),
     new THREE.Vector3(m.size[0] / 2 * scale, m.size[1] / 2 * scale, m.hi[2] * scale + dz));
-  placed = { matrix: M, box, ground: onGround };
+  placed = { matrix: M, box, ground: onGround,
+    car: { rot: base, scale, tilt: rot.map(r => base.map(b => r[0] * b[0] + r[1] * b[1] + r[2] * b[2])) } };
   wheels = null;
   if (wheel && onGround) {
     const f = carFrame(wheel.rot, scale), at = p => new THREE.Vector3(...f.back(p)).applyMatrix4(M).toArray();
@@ -389,7 +464,13 @@ export function showModel({ rot, scale, onGround, gap, wheel }, refit) {
   }
   if (onGround) ground(box, 0);
   windArrow(box);
+  drawParts(parts);
+  placed.parts = placeParts(parts.filter(p => !p.ghost));
   focus = box.clone();
+  if (placed.parts.length) {
+    const b = partBox(placed.parts);
+    focus.expandByPoint(new THREE.Vector3(...b.min)).expandByPoint(new THREE.Vector3(...b.max));
+  }
   focus.min.x -= m.size[0] * scale * 0.35;
   if (refit) fit();
 }
@@ -418,8 +499,18 @@ export function liveScene() {
       owner = new Int8Array(n + own.length).fill(-1); owner.set(own, n);
     }
   }
-  return { pos: all, idx, sealed: model.sealed, ground: placed.ground, wheels: wheelList(), own: wheels?.own, owner,
-    box: { min: placed.box.min.toArray(), max: placed.box.max.toArray() } };
+  const box = placed.box.clone();
+  let sealed = model.sealed;
+  for (const q of placed.parts || []) {
+    const p = partMesh.get(q.key), m = partMatrix(q), nv = all.length / 3, P = new Float32Array(all.length + p.pos.length), I = new Uint32Array(idx.length + p.idx.length);
+    P.set(all); I.set(idx);
+    for (let i = 0; i < p.pos.length; i += 3) box.expandByPoint(v.fromArray(p.pos, i).applyMatrix4(m).toArray(P, all.length + i) && v);
+    for (let i = 0; i < p.idx.length; i += 3) for (let k = 0; k < 3; k++) I[idx.length + i + k] = p.idx[i + (q.flip ? 2 - k : k)] + nv;
+    if (owner) { const o = new Int8Array(I.length / 3).fill(-1); o.set(owner); owner = o; }
+    all = P; idx = I; sealed = sealed && p.sealed;
+  }
+  return { pos: all, idx, sealed, ground: placed.ground, wheels: wheelList(), own: wheels?.own, owner,
+    box: { min: box.min.toArray(), max: box.max.toArray() } };
 }
 export function setLive(sim, speed) { live = sim; if (speed) liveSpeed = speed; }
 
@@ -522,6 +613,7 @@ function wake(d, box) {
 /** more: { axles, say } for the downforce arrows and the wing map. */
 export function showResult(d, mode, onGround, refit, more = {}) {
   clear();
+  partDrag.moved = null;
   wheelDrag.moved = null;            // these wheels are part of the picture, not something to grab
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(d.body_pos, 3));
@@ -596,7 +688,7 @@ renderer.setAnimationLoop(t => {
     if (w.t === 1) tween = null;
   }
   arranger.frame(!!tween);
-  wheelDrag.frame();
+  wheelDrag.frame(); partDrag.frame();
   if (floor) for (const p of floor.parts) p.visible = camera.position.z > floor.z;
   renderer.render(scene, camera);
 });
