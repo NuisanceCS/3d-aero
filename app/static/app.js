@@ -25,6 +25,8 @@ const pct = x => (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x * 100).toFixed(
 
 let state = { models: [], runs: [] };
 let modelId = null, modelVer = null, runId = null, viewMode = 'drag', shown = null;
+let focus = null, focusAt = null;       // on: the box around one part, { c, size }. focusAt: where it was last, to use again
+try { focusAt = JSON.parse(localStorage.getItem('focus')); } catch { /* start fresh */ }
 let last = localStorage.getItem('last-result');        // the result to go back to
 let kind = 'car', quality = 'quick', scale = 0.001, base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
 let picked = new Set(), metric = 'drag', nameTouched = false;
@@ -122,7 +124,7 @@ function press(group, v) {
 function syncPanel() {
   press('kind', kind); press('quality', quality);
   $('kindNote').textContent = KIND[kind];
-  $('qualityNote').textContent = QUAL[quality];
+  focusNote();
   $('groundOpts').hidden = !grounded();
   $('wingRow').hidden = kind !== 'plane';
   $('wheelSec').hidden = !grounded(); $('wheelOpts').hidden = wheelMode === 'none';
@@ -140,12 +142,27 @@ function syncSize(fromLen) {
   const f = x => fmt(x * scale / lenUnit()), u = $('lenUnit').selectedOptions[0].text;
   $('dims').textContent = `${f(s[0])} ${u} long, ${f(s[1])} ${u} wide, ${f(s[2])} ${u} tall`;
 }
+function moveFocus(spec, done) {
+  focus = focusAt = spec;
+  focusNote();
+  if (done) { localStorage.setItem('focus', JSON.stringify(spec)); remember(); }
+}
+function focusNote() {
+  $('focus').checked = !!focus; $('focusNote').hidden = !focus;
+  $('qualityNote').textContent = QUAL[quality];
+  if (!focus) return;
+  const s = focus.size.map(x => fmt(x / lenUnit()));
+  $('focusNote').textContent = `Click the part to put the box on it, then pull the dots to fit. Most of the detail goes there, and the rest of the model is done roughly. You also get the drag and lift of the inside by itself. `
+    + `Box: ${s[0]} long, ${s[1]} wide, ${s[2]} tall (${$('lenUnit').selectedOptions[0].text}).`;
+}
+$('focus').onchange = () => { focus = $('focus').checked ? focusAt || {} : null; if (focus && !focus.c) focus = { c: [NaN, NaN, NaN], size: [1, 1, 1] }; preview(false); render(); focusNote(); remember(); };
 function preview(refit) {
   if (!modelId || modelVer == null) return;
   stopLive();
   shown = null;
   V.showModel({ rot: rotation(!arranging), scale, onGround: grounded(), gap: n('gap') / 1000, wheel: arranging ? null : wheelSpec() }, refit);
   V.onWheels(arranging || !wheels ? null : moveWheels);
+  if (focus && !arranging) V.showFocus(focus, moveFocus);
   $('modes').hidden = $('legend').hidden = true;
   backButton();
 }
@@ -265,6 +282,9 @@ function syncAir() { $('air').value = [...$('air').options].find(o => +o.value =
 $('calm').value = localStorage.getItem('calm') ?? 30;
 $('calm').oninput = () => { V.setCalm($('calm').value / 100); localStorage.setItem('calm', $('calm').value); };
 V.setCalm($('calm').value / 100);
+$('sway').value = localStorage.getItem('sway') ?? 30;
+$('sway').oninput = () => { if (live) live.sway = $('sway').value / 100; localStorage.setItem('sway', $('sway').value); };
+$('moving').onchange = () => { remember(); if (live) { stopLive(); startLive(); } };
 $('count').value = localStorage.getItem('count') ?? 40000;
 const showCount = () => { $('countText').textContent = (+$('count').value).toLocaleString('en-US'); };
 $('count').oninput = () => { live?.setCount(+$('count').value); localStorage.setItem('count', $('count').value); showCount(); };
@@ -284,7 +304,7 @@ $('name').oninput = () => { nameTouched = $('name').value.trim() !== ''; };
 const KEEP = ['pitch', 'yaw', 'gap', 'speed', 'speedUnit', 'wing', 'lenUnit', 'rho'];
 function remember() {
   if (!modelId || modelVer == null) return;
-  const o = { kind, base, scale, wheelMode, wheels };
+  const o = { kind, base, scale, wheelMode, wheels, focus, moving: $('moving').checked };
   for (const k of KEEP) o[k] = $(k).value;
   localStorage.setItem('setup-' + modelId, JSON.stringify(o));
 }
@@ -334,7 +354,7 @@ function selectModel(id) {
     setArranging(false, false);
     base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]; guessed = null;
     $('pitch').value = $('yaw').value = $('pitchSlide').value = $('yawSlide').value = 0;
-    nameTouched = false; modelVer = null; wheelMode = 'none'; wheels = null; $('gap').value = 0;
+    nameTouched = false; modelVer = null; wheelMode = 'none'; wheels = null; focus = null; $('gap').value = 0;
     showFix(state.models.find(x => x.id === id)?.options || {});
   } else if (modelVer != null) { runId = null; preview(true); }
   modelId = id; runId = null;
@@ -355,8 +375,9 @@ async function loadModel() {
     if (first) {
       scale = m.report.unit;
       if (kept) {
-        ({ kind, base, scale, wheelMode = 'none', wheels = null } = kept);
+        ({ kind, base, scale, wheelMode = 'none', wheels = null, focus = null } = kept);
         for (const k of KEEP) if (kept[k] != null) $(k).value = kept[k];
+        $('moving').checked = kept.moving ?? true;
         for (const k of ['pitch', 'yaw']) $(k + 'Slide').value = n(k);
         syncAir();
         if (wheelMode !== 'none' && !wheels) fitWheels();       // saved before wheels had real sizes
@@ -393,12 +414,14 @@ $('run').onclick = async () => {
   if (sp > 100) return void ($('runError').textContent =
     'That\'s over 224 mph. Above that, air starts to compress and these results would be wrong.');
   if (!(n('rho') >= 0.05 && n('rho') <= 10)) return void ($('runError').textContent = 'Air density has to be between 0.05 and 10 kg/m³. Normal air is 1.225.');
+  if (focus && !V.focusCorners()) { runId = null; preview(false); }       // a result is on screen, so the box isn't
+  const box = focus ? V.focusCorners() : null;
   $('run').disabled = true;
   try {
     const r = await post('runs', {
       model: modelId, name: $('name').value.trim(), rotation: rotation(), scale, speed: sp, density: n('rho'), kind, quality,
       ground: grounded(), moving_ground: $('moving').checked, clearance: grounded() ? n('gap') / 1000 : 0,
-      wheels: wheelMode === 'none' ? null : V.wheelList(), wheels_own: wheelMode === 'own',
+      wheels: wheelMode === 'none' ? null : V.wheelList(), wheels_own: wheelMode === 'own', focus: box,
       pitch: n('pitch'), yaw: n('yaw'), wing_area: kind === 'plane' && n('wing') > 0 ? n('wing') : null });
     runId = r.id; nameTouched = false; suggestName();
     await poll();
@@ -422,15 +445,18 @@ async function selectRun(id, refit = true) {
       if (runId !== id) return;
       stopLive();
       shown = id; remind(id);
-      V.showResult(cache.get(id), viewMode, r.params.ground, refit);
-      legend();
+      if (viewMode === 'wing' && !r.params.ground) viewMode = 'drag';
+      const ax = axles(r);
+      legend(r);
+      V.showResult(cache.get(id), viewMode, r.params.ground, refit, { say: p => wingNote(p, ax),
+        axles: ax?.map(a => ({ ...a, text: `${fmt(Math.abs(a.lift))} N ${a.lift > 0 ? 'lift' : 'down'}` })) });
     } catch (e) { notice(e.message, 'bad'); }
   }
   render();
 }
 $('modes').onclick = e => {
   if (!e.target.dataset.v) return;
-  const flat = v => v === 'side' || v === 'top', turn = flat(viewMode) || flat(e.target.dataset.v);
+  const flat = v => v === 'side' || v === 'top' || v === 'wing', turn = flat(viewMode) || flat(e.target.dataset.v);
   viewMode = e.target.dataset.v;
   if (shown) selectRun(shown, turn);       // slices need their own angle, the rest keep yours
 };
@@ -440,7 +466,7 @@ function remind(id) { last = id; localStorage.setItem('last-result', id); }
 function backButton() {
   const r = state.runs.find(x => x.id === last && x.status === 'done');
   $('back').hidden = arranging || (shown ? !modelId || modelVer == null : !r);
-  $('back').textContent = shown ? '← Back to setup' : '← Back to result';
+  $('back').textContent = shown ? '← Setup' : '← Last result';
   $('back').title = shown ? '' : r?.name || '';
   if (wheels) wheelHint();
 }
@@ -449,17 +475,44 @@ $('back').onclick = () => {
   runId = null; preview(true); render();
 };
 $('fit').onclick = () => V.fit(shown ? viewMode : undefined);
-function legend() {
+/** How much the air lifts each axle, from the total lift and how it tips the car. Null without wheels. */
+function axles(r) {
+  const xs = (r.params.ground && r.params.wheels || []).map(w => w.c[0]);
+  if (xs.length < 2) return null;
+  const a = Math.min(...xs), b = Math.max(...xs), { lift_n: F, pitch_moment_nm: M } = r.result;
+  if (b - a < 0.1 || M == null) return null;
+  const rear = (-M - a * F) / (b - a);
+  return [{ name: 'Front wheels', x: a, lift: F - rear }, { name: 'Rear wheels', x: b, lift: rear }];
+}
+/** What the air is like where the wing is. */
+function wingNote(p, ax) {
+  const box = $('legNote'), mm = x => `${Math.round(x * 1000).toLocaleString('en-US')} mm`;
+  if (!p) return void box.replaceChildren('This test was run before the app recorded the air for wings. Press Measure drag again to get the map.');
+  const tilt = Math.round(p.angle), share = ax && Math.round((p.x - ax[0].x) / (ax[1].x - ax[0].x) * 100);
+  box.replaceChildren(el('b', { textContent: `${Math.round(p.q * 100)}% strength, ${mm(p.z)} above the road.` }),
+    ` The air here ${tilt ? `${tilt < 0 ? 'comes down' : 'rises'} at ${Math.abs(tilt)}°` : 'is level'}.`
+    + (share == null ? '' : share > 100 ? ` Every 100 N made here puts ${share} N on the rear wheels and takes ${share - 100} N off the front.`
+      : share < 0 ? ` Every 100 N made here puts ${100 - share} N on the front wheels and takes ${-share} N off the rear.`
+        : ` Every 100 N made here puts ${share} N on the rear wheels and ${100 - share} N on the front.`)
+    + ' Drag the wing to try other spots. Above the line, a wing gets at least 95% of its full strength.');
+}
+function legend(r) {
   $('modes').hidden = $('legend').hidden = false;
   press('modes', viewMode);
-  $('calmRow').hidden = viewMode !== 'lines'; $('countRow').hidden = true;
+  $('calmRow').hidden = viewMode !== 'lines'; $('countRow').hidden = $('swayRow').hidden = true;
   V.drawLegend($('legBar'));
-  const p = viewMode === 'pressure', d = viewMode === 'drag';
-  $('legNote').hidden = !d;
-  $('legTitle').textContent = d ? 'Where the drag comes from' : p ? 'Air pressure on the surface' : 'Air speed, compared with the wind';
-  $('legLo').textContent = d ? 'Pulls forward' : p ? 'Suction' : 'Faster';
-  $('legMid').textContent = d ? 'None' : p ? 'Neutral' : 'Same';
-  $('legHi').textContent = d ? 'Holds back' : p ? 'Push' : viewMode === 'lines' ? 'Slower' : 'Still';
+  const plane = r.params.kind === 'plane';
+  document.querySelector('#modes [data-v=down]').textContent = r.params.ground ? 'Downforce' : 'Lift';
+  document.querySelector('#modes [data-v=wing]').hidden = !r.params.ground;
+  const [title, lo, mid, hi, note] = {
+    drag: ['Where the drag comes from', 'Cuts drag', 'None', 'Adds drag', 'Blue spots are sucked forward, which cancels some of the drag. The haze behind is slowed air.'],
+    down: [plane ? 'Where the lift comes from' : 'Where the air presses down or lifts', 'Presses down', 'None', 'Lifts', ''],
+    pressure: ['Air pressure on the surface', 'Suction', 'Neutral', 'Push', ''],
+    lines: ['Air speed, compared with the wind', 'Faster', 'Same', 'Slower', ''],
+    wing: ['How well a wing would work', 'Stronger', 'Full strength', 'None', ' '],
+  }[viewMode] || ['Air speed, compared with the wind', 'Faster', 'Same', 'Still', ''];
+  $('legNote').hidden = !note; $('legNote').textContent = note;
+  $('legTitle').textContent = title; $('legLo').textContent = lo; $('legMid').textContent = mid; $('legHi').textContent = hi;
 }
 V.onTheme(() => { if (shown) selectRun(shown, false); else preview(false); });
 
@@ -493,14 +546,14 @@ async function startLive() {
   await new Promise(r => setTimeout(r, 30));           // let the button repaint first
   try {
     $('live3d').hidden = false;
-    live = await Live.create($('live3d'), V.liveScene(), {
+    live = await Live.create($('live3d'), { ...V.liveScene(), still: grounded() && !$('moving').checked }, {
       count: +$('count').value,
       budget: kind === 'plane' ? 7e6 : 6e6,           // wings are thin, so they need smaller cells
       grip: kind !== 'plane', speed: speedMs(), nu: 1.48e-5 * 1.225 / Math.max(0.05, n('rho')),
       onLost: () => { stopLive(); notice('The graphics card stopped the live wind. Press Play to try again.', 'bad'); } });
-    live.running = true;
+    live.running = true; live.sway = $('sway').value / 100;
     V.setLive(live, speedMs);
-    $('modes').hidden = true; $('legend').hidden = $('calmRow').hidden = $('countRow').hidden = false; $('legNote').hidden = true;
+    $('modes').hidden = true; $('legend').hidden = $('calmRow').hidden = $('countRow').hidden = $('swayRow').hidden = false; $('legNote').hidden = true;
     $('legTitle').textContent = 'Energy the air has lost to drag';
     $('legLo').textContent = 'None'; $('legMid').textContent = 'Half'; $('legHi').textContent = 'All';
     const g = $('legBar').getContext('2d'), k = g.createLinearGradient(0, 0, $('legBar').width, 0);
@@ -566,9 +619,15 @@ function results(r) {
     row(r.params.wing_area ? 'Wing area' : 'Area seen from above', `${fmt(f.ref)} m²`);
   } else {
     row(q.lift_n < 0 ? 'Downforce' : 'Lift', `${fmt(Math.abs(q.lift_n))} N`);
+    for (const a of axles(r) || []) row(`On the ${a.name.toLowerCase()}`, `${fmt(Math.abs(a.lift))} N ${a.lift > 0 ? 'lift' : 'down'}`);
     row('Frontal area', `${fmt(q.frontal_area)} m²`);
   }
   row('Drag area (Cd × area)', `${fmt(f.area)} m²`);
+  if (q.spot_drag_n != null) {
+    const give = x => x > 0.05 ? ` ±${fmt(x, 2)}` : '';
+    row('Drag inside the focus box', `${fmt(Math.abs(q.spot_drag_n))} N${q.spot_drag_n < 0 ? ' forward' : ''}${give(q.spot_drag_wobble)}`);
+    row(`${q.spot_lift_n < 0 ? 'Downforce' : 'Lift'} inside the focus box`, `${fmt(Math.abs(q.spot_lift_n))} N${give(q.spot_lift_wobble)}`);
+  }
   if (Math.abs(q.side_n) > 0.03 * Math.abs(q.drag_n)) row('Side force', `${fmt(q.side_n)} N`);
   row('From shape', `${Math.round(q.drag_pressure_n / q.drag_n * 100)}%`);
   row('From skin friction', `${Math.round(q.drag_friction_n / q.drag_n * 100)}%`);
@@ -577,7 +636,8 @@ function results(r) {
   const warn = [];
   if (!q.steady) warn.push(`The airflow never fully settled. Drag was still moving by about ±${(f.wob * 100).toFixed(1)}%, so treat small differences with care.`);
   if (q.reynolds < 1e5) warn.push('This is small or slow enough that real air may flow more smoothly than the test assumes. Expect less accurate numbers.');
-  if (r.params.quality === 'quick') warn.push('Quick quality is only a rough answer.');
+  if (r.params.focus) warn.push('This was a focused test. Trust the difference between two tests with the same box more than the total, because the rest of the model was done roughly.');
+  else if (r.params.quality === 'quick') warn.push('Quick quality is only a rough answer.');
   if (f.plane && !r.params.wing_area) warn.push('Cd and Cl use the whole area seen from above. Enter the wing area to match published figures.');
   if (warn.length) box.append(el('div', { className: 'warnbox' }, ...warn.map((w, i) =>
     el('p', { textContent: w, style: i === warn.length - 1 ? 'margin:0' : '' }))));
@@ -616,6 +676,7 @@ function compare() {
   if (metric === 'drag' && new Set(rs.map(r => r.params.speed.toFixed(2))).size > 1) w.push('These ran at different speeds. Compare drag area instead.');
   if (/drag|lift/.test(metric) && new Set(rs.map(rho)).size > 1) w.push('These ran in air of different density, which changes the forces. Compare drag area to judge the shapes alone.');
   if (new Set(rs.map(r => r.params.quality)).size > 1) w.push('These ran at different quality settings, which shifts the numbers. Rerun them at the same one.');
+  if (new Set(rs.map(r => r.params.focus ? 'box' : '')).size > 1) w.push('Only some of these used a focus box, which shifts the numbers. Rerun them the same way.');
   if (new Set(rs.map(r => r.params.ground)).size > 1) w.push('Some of these ran on a road and some in open air.');
   if (w.length) box.append(el('div', { className: 'warnbox', textContent: w.join(' ') }));
 }

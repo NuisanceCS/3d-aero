@@ -9,9 +9,14 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
 3. For a car, choose its wheels. **Add wheels** centers four in the arches and sets the ride height so the tires touch the road. Pick the wheel size in inches, then a tire size sold for it, like 205/45 R17. Drag a wheel in the view to move it: along the car, or in and out. The other side always matches, and front and rear move together unless you untick that. **Has wheels** finds the wheels already in the model. Both kinds spin at road speed, in Play wind and in Measure drag.
 4. Check the size and set the wind speed.
 5. Set the air density if you want something other than sea level. Thinner air means less drag.
-6. Press **Play wind** to watch the air flow around the model live. Particles turn orange and red as the air loses energy, which is where drag comes from. The **Undisturbed air** slider fades out air the model isn't affecting. A few scout particles go first, then most of the rest are sent where the scouts lost energy, so the crowd shows where the drag is, not where there's more air. The **Particles** slider sets how many there are.
-7. Press **Measure drag** to get the numbers. This takes a few minutes. **Drag** shows where it comes from: red spots hold the model back, by being pushed at the front or sucked at the rear, and blue spots pull it forward. The haze behind is slowed air. Slowed air is orange or red in every view. **Back to setup** and **Back to result** switch between the two.
-8. Tick two or more tests to compare them.
+6. Press **Play wind** to watch the air flow around the model live. Particles turn orange and red as the air loses energy, which is where drag comes from. The **Undisturbed air** slider fades out air the model isn't affecting. A few scout particles go first, then most of the rest are sent where the scouts lost energy, so the crowd shows where the drag is, not where there's more air. The **Particles** slider sets how many there are, and **Natural drift** makes them wander like real air does (it only changes how they look).
+7. Press **Measure drag** to get the numbers. This takes a few minutes. The result has several views:
+   - **Drag**: red spots add drag, by being pushed at the front or sucked back at the rear. Blue spots are sucked forward, which cancels some of it. The haze behind is slowed air. Slowed air is orange or red in every view.
+   - **Downforce**: blue spots are pressed down, red ones lifted. The arrows show how much lands on the front and rear wheels, if the car has wheels.
+   - **Wing** (cars): how strong the air is around the car, averaged over the width of a wing. Drag the yellow wing to read a spot. It's a map of the car without that wing, so test the real one to be sure.
+   - **Setup** and **Last result** at the top left switch between the two.
+8. Adding a part? Tick **Focus on one part**, click it, and pull the dots to fit the box. Most of the detail goes there, the rest of the model is done roughly, and you get the drag and downforce of what's inside the box by itself. Test with and without the part using the same box.
+9. Tick two or more tests to compare them.
 
 ## Good to know
 

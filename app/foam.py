@@ -28,11 +28,11 @@ RHO = 1.225        # air at sea level, 15 C, unless the test says otherwise
 MU = RHO * 1.48e-5  # how sticky air is; barely changes with density
 CORES = max(1, min(8, (os.cpu_count() or 2) // 4 * 2))   # physical cores, even number
 
-# cells: rough mesh size to aim for. iters: most solver steps allowed.
+# cells: rough mesh size to aim for. iters: most solver steps allowed. focus: cells for the box in a focused test.
 QUALITY = {
-    "quick": {"cells": 250_000, "iters": 300},
-    "standard": {"cells": 700_000, "iters": 500},
-    "fine": {"cells": 2_000_000, "iters": 800},
+    "quick": {"cells": 250_000, "iters": 300, "focus": 350_000},
+    "standard": {"cells": 700_000, "iters": 500, "focus": 900_000},
+    "fine": {"cells": 2_000_000, "iters": 800, "focus": 2_200_000},
 }
 
 
@@ -121,8 +121,9 @@ def wheel_faces(v, f, w):
     return inside[f].all(1)
 
 
-def plan(v, f, quality, ground, half=False):
-    """Tunnel size and cell sizes for this model. half: only the y > 0 side is simulated."""
+def plan(v, f, quality, ground, half=False, focus=None):
+    """Tunnel size and cell sizes for this model. half: only the y > 0 side is simulated.
+    focus: a box (low corner, high corner) that gets the detail, while the rest is done as in a Quick test."""
     lo, hi = v.min(0), v.max(0)
     size = hi - lo
     area = geo.frontal_area(v, f)
@@ -139,8 +140,20 @@ def plan(v, f, quality, ground, half=False):
     z1 = hi[2] + side
 
     # Mesh size is dominated by cells near the skin, so work back from that
-    ds = math.sqrt(skin * (0.5 if half else 1) * 20 / QUALITY[quality]["cells"])
+    ds = math.sqrt(skin * (0.5 if half else 1) * 20 / QUALITY[quality if focus is None else "quick"]["cells"])
     ds = min(ds, sa / 12)
+    more = 0
+    if focus is not None:
+        # The box's cells come from its size alone, not from what's in it, so a car with and without a part gets the
+        # same ones there. The rest of the cells are then whole doublings of those, as near to a Quick test as that allows.
+        a = np.maximum(focus[1] - focus[0], 1e-9)
+        skin_there, fine, coarse = 2 * max(a[0] * a[1], a[0] * a[2], a[1] * a[2]), 1e-5 * big, big
+        for _ in range(60):
+            h = math.sqrt(fine * coarse)
+            over = 20 * skin_there / h ** 2 + 1.6 * a.prod() / (2 * h) ** 3 > QUALITY[quality]["focus"]
+            fine, coarse = (h, coarse) if over else (fine, h)
+        more = max(1, round(math.log2(ds / h)))
+        ds = h * 2 ** more
     n = int(np.clip(round(math.log2(side / 9 / ds)), 3, 8))
     d0 = ds * 2 ** n
     cells = [max(4, math.ceil(L / d0)) for L in (x1 - x0, y1 if half else 2 * y1, z1 - z0)]
@@ -148,7 +161,7 @@ def plan(v, f, quality, ground, half=False):
     y1 = cells[1] * d0 / (1 if half else 2)
     z1 = z0 + cells[2] * d0
     return dict(lo=lo, hi=hi, size=size, area=area, sa=sa, big=big, skin=skin,
-                half=half, box=(x0, x1, 0.0 if half else -y1, y1, z0, z1), cells=cells, ds=ds, level=n,
+                half=half, box=(x0, x1, 0.0 if half else -y1, y1, z0, z1), cells=cells, ds=ds, level=n, more=more, focus=focus,
                 planform=geo.frontal_area(v[:, [2, 0, 1]], f))
 
 
@@ -166,12 +179,26 @@ def is_symmetric(v, f):
     return bool(np.quantile(d, 0.995) < 0.002 * big and d.max() < 0.008 * big)
 
 
+def air_grid(p):
+    """Points around a car where the air is recorded, to show where a wing would work: x, y and z values.
+    They reach over most of the car's width, because a wing does too."""
+    (x0, y0, _), (x1, y1, z1) = p["lo"], p["hi"]
+    d, w = p["size"][0] / 80, max(abs(y0), abs(y1))
+    ys = np.linspace(-0.8, 0.8, 7) * w
+    if p["half"]:
+        ys = ys[3:] + [0.02 * p["ds"], 0, 0, 0]
+    return np.arange(x0 - 0.1 * p["size"][0], x1 + 0.25 * p["size"][0], d), ys, np.arange(d / 2, z1 + 0.45 * p["size"][2], d)
+
+
 def write_case(case: Path, v, f, p, speed, ground, moving, iters, cores, rho=RHO, wheels=(), part=None, inner=()):
-    """part: which wheel each face belongs to, or -1 for the body. inner: points inside the body that air mustn't reach."""
+    """part: which wheel each face belongs to, or -1 for the body. One past the last wheel: the spot in focus. inner: points inside the body that air mustn't reach."""
     for d in ("constant/triSurface", "system", "0.orig"):
         (case / d).mkdir(parents=True, exist_ok=True)
     part = np.full(len(f), -1) if part is None else part
     names = ["body"] + [f"wheel{k}" for k in range(len(wheels))]
+    spot = bool((part == len(wheels)).any())
+    if spot:
+        names.append("bodyspot")
     for k, name in enumerate(names):
         geo.write_stl(case / f"constant/triSurface/{name}.stl", v, f[part == k - 1], name)
 
@@ -200,6 +227,10 @@ boundary (
         b[0] = hi[0] + down * sa
         return f"min {_vec(a)}; max {_vec(b)};"
 
+    deep, near = p["more"], ""
+    if p["focus"] is not None:           # the air around the spot, reaching a bit behind it
+        a, b = p["focus"]
+        near = f"min {_vec(a - 0.05 * (b - a))}; max {_vec(b + [0.5, 0.05, 0.05] * (b - a))};"
     w("system/snappyHexMeshDict", "dictionary", f"""
 castellatedMesh true; snap true; addLayers true;
 geometry {{
@@ -211,11 +242,12 @@ castellatedMeshControls {{
   maxLocalCells 4000000; maxGlobalCells 12000000; minRefinementCells {iters};
   maxLoadUnbalance 0.1; nCellsBetweenLevels 3; resolveFeatureAngle 18;
   allowFreeStandingZoneFaces true;
-  features ( {" ".join(f'{{ file "{m}.eMesh"; level {n}; }}' for m in names)} );
-  refinementSurfaces {{ {" ".join(f"{m} {{ level ({n if m == 'body' else n + 2} {n + 2}); patchInfo {{ type wall; }} }}" for m in names)} }}
+  features ( {" ".join(f'{{ file "{m}.eMesh"; level {n + deep if m == "bodyspot" else n}; }}' for m in names)} );
+  refinementSurfaces {{ {" ".join(f"{m} {{ level ({n + deep if m == 'bodyspot' else n if m == 'body' else n + 2} {n + deep + 1 if m == 'bodyspot' else n + 1 if m == 'body' and deep else n + 2}); patchInfo {{ type wall; }} }}" for m in names)} }}
   refinementRegions {{
     near {{ mode inside; levels ((1e15 {max(1, n - 2)})); }}
     wake {{ mode inside; levels ((1e15 {max(1, n - 3)})); }}
+    {f'focus {{ mode inside; levels ((1e15 {n + deep - 1})); }}' if near else ''}
   }}
   locationInMesh ({x0 + 0.37 * ds * 2 ** n} {y0 + 0.41 * ds * 2 ** n} {z1 - 0.43 * ds * 2 ** n});
   {f"locationsOutsideMesh ({' '.join(_vec(q) for q in inner)}); useLeakClosure true;" if len(inner) else ""}
@@ -223,7 +255,7 @@ castellatedMeshControls {{
 snapControls {{ nSmoothPatch 3; tolerance 2.0; nSolveIter 50; nRelaxIter 5;
   nFeatureSnapIter 10; implicitFeatureSnap false; explicitFeatureSnap true; multiRegionFeatureSnap false; }}
 addLayersControls {{
-  relativeSizes true; layers {{ "(body|wheel.*)" {{ nSurfaceLayers 3; }} }}
+  relativeSizes true; layers {{ "(body.*|wheel.*)" {{ nSurfaceLayers 3; }} }}
   expansionRatio 1.25; finalLayerThickness 0.45; minThickness 0.08;
   nGrow 0; featureAngle 160; slipFeatureAngle 30; nRelaxIter 3;
   nSmoothSurfaceNormals 1; nSmoothNormals 3; nSmoothThickness 10;
@@ -250,7 +282,7 @@ mergeTolerance 1e-6;
 {{ name rimSet{k}; type cellSet; action new; source cylinderToCell; p1 {end(q, -1)}; p2 {end(q, 1)}; radius {zone(q):.6g}; }}
 {{ name rim{k}; type cellZoneSet; action new; source setToCellZone; set rimSet{k}; }}""" for k, q in enumerate(wheels)) + "\n);\n")
         w("constant/MRFProperties", "dictionary", "".join(f"""
-rim{k} {{ cellZone rim{k}; active yes; nonRotatingPatches (body); origin {_vec(q['c'])}; axis {_vec(q['axis'])}; omega {-speed / q['r']:.9g}; }}
+rim{k} {{ cellZone rim{k}; active yes; nonRotatingPatches (body{' bodyspot' if spot else ''}); origin {_vec(q['c'])}; axis {_vec(q['axis'])}; omega {-speed / q['r']:.9g}; }}
 """ for k, q in enumerate(wheels)))
     w("system/decomposeParDict", "dictionary",
       f"numberOfSubdomains {cores}; method hierarchical;\n"
@@ -265,19 +297,26 @@ rim{k} {{ cellZone rim{k}; active yes; nonRotatingPatches (body); origin {_vec(q
     view = f"({lo[0] - 0.8 * p['big']} {lo[1] - 1.2 * p['big']} {max(z0, lo[2] - 0.8 * p['big'])})" \
            f"({hi[0] + 2.2 * p['big']} {hi[1] + 1.2 * p['big']} {hi[2] + 0.8 * p['big']})"
     zc = (lo[2] + hi[2]) / 2
+    air = ""
+    if ground:
+        xs, yy, zz = air_grid(p)
+        spots = " ".join(f"({x:.5g} {y:.5g} {z:.5g})" for y in yy for z in zz for x in xs)
+        air = "air { type probes; libs (sampling); writeControl onEnd; fields (U); fixedLocations true; " \
+              f"interpolationScheme cellPoint; includeOutOfBounds true; verbose false; probeLocations ({spots}); }}"
     vtk = "surfaceFormat vtk; formatOptions { vtk { legacy true; format ascii; precision 5; } }"
     w("system/controlDict", "dictionary", f"""
 application simpleFoam; startFrom latestTime; startTime 0; stopAt endTime; endTime {iters};
 deltaT 1; writeControl timeStep; writeInterval 100000; purgeWrite 1; writeFormat binary;
 writePrecision 8; timeFormat general; timePrecision 6; runTimeModifiable false;
 functions {{
-  forces {{ type forces; libs (forces); patches (body "wheel.*"); rho rhoInf; rhoInf {rho};
+  forces {{ type forces; libs (forces); patches ("body.*" "wheel.*"); rho rhoInf; rhoInf {rho};
     CofR (0 0 0); writeControl timeStep; writeInterval 1; log false; }}
+  {f'spot {{ type forces; libs (forces); patches (bodyspot); rho rhoInf; rhoInf {rho}; CofR (0 0 0); writeControl timeStep; writeInterval 1; log false; }}' if spot else ''}
   stopper {{ type abort; libs (utilityFunctionObjects); file "<case>/STOP"; action writeNow; }}
   yPlus {{ type yPlus; libs (fieldFunctionObjects); writeFields false; writeControl onEnd; }}
   skin {{ type surfaces; libs (sampling); writeControl onEnd; fields (p); interpolationScheme cellPoint;
     {vtk}
-    surfaces {{ body {{ type patch; patches (body "wheel.*"); interpolate true; triangulate false; }} }} }}
+    surfaces {{ body {{ type patch; patches ("body.*" "wheel.*"); interpolate true; triangulate false; }} }} }}
   slices {{ type surfaces; libs (sampling); writeControl onEnd; fields (p U); interpolationScheme cellPoint;
     {vtk}
     surfaces {{
@@ -290,6 +329,7 @@ functions {{
     direction forward; lifeTime 6000; nSubCycle 4; cloud lines; setFormat vtk;
     formatOptions {{ vtk {{ legacy true; format ascii; precision 5; }} }}
     seedSampleSet {{ type cloud; axis xyz; points ({seeds}); }} }}
+  {air}
 }}
 """)
     w("system/fvSchemes", "dictionary", """
@@ -330,7 +370,7 @@ relaxationFactors { equations { U 0.85; k 0.7; omega 0.7; } }
         w(f"0.orig/{name}", cls, f"""dimensions {dims}; internalField uniform {val};
 boundaryField {{
 {inc}  inlet {{ {inlet} }} outlet {{ {outlet} }} ground {{ {gnd} }}
-  sides {{ {sides} }} body {{ {body} }}
+  sides {{ {sides} }} "body.*" {{ {body} }}
   {" ".join(f"wheel{k} {{ {wheel(q) if wheel else body} }}" for k, q in enumerate(wheels))}
 }}
 """)
@@ -354,11 +394,11 @@ boundaryField {{
 
 # ---------------------------------------------------------------- results
 
-def read_forces(case: Path, half=False):
+def read_forces(case: Path, half=False, of="forces"):
     """Force and moment history: step, total xyz, pressure part xyz, moment xyz.
     half: turn one side's numbers into the whole model's."""
     def load(name):
-        fs = sorted((case / "postProcessing/forces").glob(f"*/{name}.dat"))
+        fs = sorted((case / "postProcessing" / of).glob(f"*/{name}.dat"))
         if not fs:
             return np.zeros((0, 10))
         rows = []
@@ -451,7 +491,7 @@ def _latest(case, func, name):
     return max(fs, key=lambda q: float(q.parent.name)) if fs else None
 
 
-def export_view(case: Path, out: Path, speed, half=False):
+def export_view(case: Path, out: Path, speed, half=False, air=None):
     """Pack the 3D results into one binary file for the viewer."""
     q = 0.5 * speed ** 2
     head, blobs, pos = {}, [], 0
@@ -505,6 +545,16 @@ def export_view(case: Path, out: Path, speed, half=False):
             add("line_pos", np.concatenate(pts), "float32")
             add("line_u", np.concatenate(u), "float32")
             add("line_start", start, "uint32")
+    s = _latest(case, "air", "U") if air else None
+    if s:
+        nums = s.read_text(errors="ignore").rstrip().rsplit("\n", 1)[-1].replace("(", " ").replace(")", " ").split()[1:]
+        xs, ys, zs = air
+        u = np.array(nums, dtype=np.float64).reshape(len(ys), len(zs), len(xs), 3) / speed
+        u[np.abs(u).max(-1) > 1e3] = np.nan          # inside the car
+        add("air_grid", [len(xs), len(ys), len(zs), xs[0], zs[0], xs[1] - xs[0]], "float32")
+        add("air_y", ys, "float32")
+        add("air_ux", u[..., 0], "float32")
+        add("air_uz", u[..., 2], "float32")
     h = json.dumps(head).encode()
     h += b" " * (-(len(h) + 4) % 4)
     with open(out, "wb") as fh:
@@ -593,18 +643,29 @@ class Run:
         keep = [k for k in range(len(wheels)) if (part == k).any()]
         if half:                 # the other side's wheels are mirror images
             keep = [k for k in keep if wheels[k]["c"][1] > 0]
-        p = plan(v, f, q, ground, half)
+        focus = P.get("focus")
+        if focus:
+            focus = np.array([focus["min"], focus["max"]], float)
+            if half:             # look at the side that's there
+                y = np.abs(focus[:, 1])
+                focus[:, 1] = [0 if focus[0, 1] < 0 < focus[1, 1] else y.min(), y.max()]
+        p = plan(v, f, q, ground, half, focus)
         if ground and v[:, 2].min() < p["ds"] * 0.5:
             v[:, 2] -= p["ds"] * 0.3      # press contact patches into the floor
             inner = [q - [0, 0, p["ds"] * 0.3] for q in inner]
             for w in wheels:
                 w["c"] = [*w["c"][:2], w["c"][2] - p["ds"] * 0.3]
-            p = plan(v, f, q, ground, half)
+            p = plan(v, f, q, ground, half, focus)
         # Wheels that aren't kept have no patch of their own, so number the rest in order
         order = {k: i for i, k in enumerate(keep)}
         there = np.isin(part, [-1, *keep])
         case_f, part = f[there], np.array([order.get(k, -1) for k in part[there].tolist()])
         wheels = [wheels[k] for k in keep]
+        if focus is not None:
+            v, case_f, src, inside = geo.carve(v, case_f, *(focus if not half or focus[0, 1] else focus - [[0, 1e9, 0], [0, 0, 0]]))
+            part = part[src]
+            part[inside & (part < 0)] = len(wheels)
+        spot = bool((part == len(wheels)).any())
         iters = QUALITY[q]["iters"]
         write_case(self.case, v, case_f, p, speed, ground, bool(P.get("moving_ground", True)),
                    iters, self.cores, rho, wheels, part, inner)
@@ -674,7 +735,14 @@ class Run:
             "reynolds": speed * float(p["size"][0]) * rho / MU,
             "box": list(p["box"]), "history": [round(x, 5) for x in self.history],
         }
-        export_view(self.case, self.dir / "view.bin", speed, half)
+        if spot:
+            s = read_forces(self.case, half and focus[0, 1] == 0, "spot")[-n:]
+            res["spot_drag_n"], res["spot_lift_n"] = float(s[:, 1].mean()), float(s[:, 3].mean())
+            res["spot_drag_wobble"], res["spot_lift_wobble"] = float(s[:, 1].std()), float(s[:, 3].std())
+            res["spot_last"] = [float(s[-1, 1]), float(s[-1, 3])]
+        if focus is not None:
+            res["spot_cell"] = p["ds"] / 2 ** p["more"]
+        export_view(self.case, self.dir / "view.bin", speed, half, air_grid(p) if ground else None)
         res["seconds"] = round(time.time() - t0, 1)
         (self.dir / "result.json").write_text(json.dumps(res))
         # The raw solver files are large and nothing uses them afterwards

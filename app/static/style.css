@@ -104,11 +104,12 @@ main { min-width: 0; height: 100vh; }
 #legend { position: absolute; left: 14px; bottom: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 12px; width: 246px; }
 #legBar { width: 100%; height: 10px; display: block; border-radius: 3px; margin: 5px 0 3px; }
 #legend p { margin: 6px 0 0; color: var(--ink2); }
+#legend p b { color: var(--ink); }
 #legend div { display: flex; justify-content: space-between; color: var(--ink2); }
-#calmRow, #countRow { display: block; margin-top: 8px; }
+#calmRow, #swayRow, #countRow { display: block; margin-top: 8px; }
 #calmRow { padding-top: 7px; border-top: 1px solid var(--line); }
 #countRow b { float: right; font-weight: 400; color: var(--ink2); font-variant-numeric: tabular-nums; }
-#calmRow input, #countRow input { display: block; margin: 3px 0 0; }
+#calmRow input, #swayRow input, #countRow input { display: block; margin: 3px 0 0; }
 #empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; pointer-events: none; }
 #empty h2 { font-size: 20px; margin-bottom: 4px; }
 #empty p { color: var(--ink2); }

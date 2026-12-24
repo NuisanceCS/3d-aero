@@ -17,7 +17,7 @@ const DIRS = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]
   [1, -1, 0], [-1, 1, 0], [1, 0, -1], [-1, 0, 1], [0, 1, -1], [0, -1, 1]];
 const OPP = i => i === 0 ? 0 : i % 2 ? i + 1 : i - 1;
 const W = i => i === 0 ? 1 / 3 : i < 7 ? 1 / 18 : 1 / 36;
-const FLUID = 0, SOLID = 1, WIND = 2, OUTLET = 3, SKIN = 4, SIDE = 5;   // SKIN: air touching the model
+const FLUID = 0, SOLID = 1, WIND = 2, OUTLET = 3, SKIN = 4, SIDE = 5, ROAD = 6;   // SKIN: air touching the model. ROAD: standing still
 export const MOST = 200000;             // particles the slider can ask for
 const GY = 32, GZ = 20;                // squares of the release window that keep score
 const SCOUT = 5;                       // one particle in this many is released anywhere, not just where drag is
@@ -141,10 +141,10 @@ export function layout(box, ground, budget) {
   return { dx, dims, origin: [lo[0], lo[1], ground ? -0.5 * dx : lo[2]] };
 }
 
-function flagCells(solid, [nx, ny, nz], ground) {
+function flagCells(solid, [nx, ny, nz], ground, still) {
   const f = new Uint32Array(nx * ny * nz);
   for (let z = 0, c = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++, c++) {
-    if (x === 0 || (z === 0 && ground)) f[c] = WIND;
+    if (x === 0 || (z === 0 && ground)) f[c] = x && still ? ROAD : WIND;       // a moving road is just more wind
     else if (y === 0 || z === 0 || y === ny - 1 || z === nz - 1) f[c] = SIDE;
     else if (x === nx - 1) f[c] = OUTLET;
     else if (solid[c]) f[c] = SOLID;
@@ -156,13 +156,13 @@ function flagCells(solid, [nx, ny, nz], ground) {
 }
 
 /** For each air cell touching the model: which way the real surface faces, and how far away it is (in cells). */
-export function surface(pos, idx, origin, dx, [nx, ny, nz], flags, grip, wheels, owner) {
+export function surface(pos, idx, origin, dx, [nx, ny, nz], flags, grip, wheels, owner, still) {
   const id = new Map();
   for (let c = 0; c < flags.length; c++) if (flags[c] === SKIN) id.set(c, id.size);
   const { near, edge, tri } = nearest(pos, idx, origin, dx, [nx, ny, nz], id, 16);
   // Tyres turn with the road and drag the air they touch along. The thin wedge where tyre meets road is finer than
   // these cells and would trap far too much pressure, so the drag-along fades out there.
-  if (owner) for (const [c, i] of id) {
+  if (owner && !still) for (const [c, i] of id) {
     const w = wheels[owner[tri[i]]];
     if (!w) continue;
     const y1 = near[i * 16 + 3], at = [c % nx, Math.floor(c / nx) % ny, Math.floor(c / (nx * ny))];
@@ -279,7 +279,7 @@ function closest(x, y, z, a, b, c) {      // nearest point of a triangle (Ericso
 const COMMON = `
 struct Params { nx: u32, ny: u32, nz: u32, n: u32,
   emitLo: vec2f, emitHi: vec2f, steps: f32, frame: u32, fill: f32, u0: f32,
-  count: u32, report: f32, nu: f32, pad1: u32 };
+  count: u32, report: f32, nu: f32, sway: f32, clock: f32 };
 `;
 const sum = (f) => DIRS.map((d, i) => f(i, d)).filter(Boolean).join(' + ').replace(/\+ -/g, '- ') || '0.0';
 const axis = (v, k) => sum((i, d) => d[k] ? `${d[k] < 0 ? '-' : ''}${v}${i}` : '');
@@ -329,7 +329,7 @@ fn rub(u2: vec3f, s: Skin, nu: f32) -> vec3f {      // friction per unit area
 
 const TURNS = 64;       // most steps between pictures
 const METAL = (a, b) => `
-struct Wheel { c: vec4f, a: vec4f, s: vec4f };      // middle and radius; axle, spoke position, bore; hub, half spoke, thickness
+struct Wheel { c: vec4f, a: vec4f, s: vec4f };      // middle and radius; axle, spoke position, bore; hub, half spoke, thickness, 1 if turning
 struct Turn { road: f32 };
 @group(0) @binding(${a}) var<uniform> wheels: array<Wheel, 8>;
 @group(0) @binding(${b}) var<uniform> T: Turn;
@@ -341,7 +341,7 @@ fn metal(c: vec3f, k: u32) -> vec4f {
   let deep = clamp(q.s.z * 0.5 + 0.5 - abs(dot(d, ax) - q.a.z), 0.0, min(1.0, q.s.z));
   let turn = atan2(p.y, p.x + 1e-6) - T.road / q.c.w; let g = turn - 1.2566371 * round(turn / 1.2566371);
   let spoke = clamp(q.s.y + 0.5 - abs(R * sin(g)), 0.0, min(1.0, 2.0 * q.s.y));
-  return vec4f(cross(ax, d) * (-${U0} / q.c.w), min(0.85, deep * max(spoke, clamp(q.s.x + 0.5 - R, 0.0, 1.0))));
+  return vec4f(cross(ax, d) * (-${U0} * q.s.w / q.c.w), min(0.85, deep * max(spoke, clamp(q.s.x + 0.5 - R, 0.0, 1.0))));
 }
 fn wheelAt(flag: u32) -> u32 {      // 0 for none
   let kind = flag & 7u;
@@ -373,6 +373,20 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     let u = mix(vec3f(P.u0, 0.0, 0.0), clamp(v, vec3f(0.0, -0.08, -0.08), vec3f(0.16, 0.08, 0.08)), 0.5);
     let r = ri * 0.5; let rho = 1.0 + r; let uu = 1.5 * dot(u, u);
     ${DIRS.map((d, i) => `{ let e = ${dot(d)}; B[${i} * N + c] = ${W(i)} * (r + rho * (3.0 * e + 4.5 * e * e - uu)); }`).join('\n    ')}
+    return;
+  }
+  if (kind == ${ROAD}u) {      // a road standing still: slows the air above it by a turbulent layer's friction, and no more
+    let s = c + nx * ny;
+    var v = vec3f(0.0); var r1 = 0.0;
+    if ((flags[s] & 7u) != ${SOLID}u) {
+      ${DIRS.map((_, i) => `let f${i} = A[${i} * N + s];`).join(' ')}
+      ${MOMENTS}
+      let t = vec3f(u.xy, 0.0); let sp = max(length(t), 1e-7);
+      let drag = max(pow(sp / (8.3 * pow(0.5 / P.nu, 0.142857)), 1.75), 2.0 * P.nu * sp);
+      v = t * max(0.0, 1.0 - 6.0 * drag / sp); r1 = r;      // cells swap a sixth of their speed difference each step
+    }
+    let h = 1.0 + r1; let vv = 1.5 * dot(v, v);
+    ${DIRS.map((d, i) => `{ let e = ${dot(d, 'v')}; B[${i} * N + c] = ${W(i)} * (r1 + h * (3.0 * e + 4.5 * e * e - vv)); }`).join('\n    ')}
     return;
   }
   if (kind == ${OUTLET}u) {
@@ -506,10 +520,22 @@ fn sample(p: vec3f) -> vec4f {
   return mix(mix(mix(V[c], V[c + 1], t.x), mix(V[c + y], V[c + y + 1], t.x), t.y),
     mix(mix(V[c + z], V[c + z + 1], t.x), mix(V[c + z + y], V[c + z + y + 1], t.x), t.y), t.z);
 }
-fn rand(seed: u32) -> f32 {
+fn mixed(seed: u32) -> u32 {
   var s = seed * 747796405u + 2891336453u;
   s = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-  return f32((s >> 22u) ^ s) / 4294967296.0;
+  return (s >> 22u) ^ s;
+}
+fn rand(seed: u32) -> f32 { return f32(mixed(seed)) / 4294967296.0; }
+// The small eddies any real air has, carried along by the wind. Only the particles feel them, not the air or the drag.
+fn eddies(p: vec3f) -> vec3f {
+  let q = (p - vec3f(P.u0 * P.clock, 0.0, 0.0)) * 6.2832 / (P.emitHi.y - P.emitLo.y);
+  let t = P.clock / P.fill * 6.0;
+  return 0.50 * vec3f(0.35, 0.94, 0.0) * sin(dot(q, vec3f(-0.75, 0.28, 0.90)) + t)
+    + 0.50 * vec3f(0.30, 0.0, 0.95) * sin(dot(q, vec3f(0.95, 0.80, -0.30)) - 1.3 * t + 2.1)
+    + 0.30 * vec3f(0.0, 0.71, -0.71) * sin(dot(q, vec3f(1.90, 1.30, 1.30)) + 1.7 * t + 4.0)
+    + 0.30 * vec3f(0.0, 0.80, 0.60) * sin(dot(q, vec3f(-2.30, 1.20, -1.60)) - 2.1 * t + 0.7)
+    + 0.20 * vec3f(0.0, 0.0, 1.0) * sin(dot(q, vec3f(3.70, -3.10, 0.0)) + 2.9 * t + 5.2)
+    + 0.20 * vec3f(0.0, 1.0, 0.0) * sin(dot(q, vec3f(-4.10, 0.0, 3.30)) - 3.1 * t + 1.6);
 }
 // Particles are sent mostly where earlier ones lost energy; scouts go anywhere
 fn release(i: u32, s: u32) -> vec3f {
@@ -538,7 +564,10 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   if (!fresh) {
     let a = sample(p.pos.xyz);
     let m = sample(p.pos.xyz + a.xyz * P.steps * 0.5);
-    p.pos = vec4f(p.pos.xyz + m.xyz * P.steps, p.pos.w);
+    // Eddies fade where the air is slow, and stop next to the model so they never push a particle into it
+    let near = flags[cell(vec3i(round(clamp(p.pos.xyz, vec3f(0.0), vec3f(f32(P.nx), f32(P.ny), f32(P.nz)) - 2.0))))] & 7u;
+    let sway = select(P.sway * min(length(m.xyz), P.u0), 0.0, near == ${SKIN}u);
+    p.pos = vec4f(p.pos.xyz + (m.xyz + sway * eddies(p.pos.xyz)) * P.steps, p.pos.w);
     let left = dot(m.xyz, m.xyz) / (P.u0 * P.u0) + 0.6667 * m.w / (P.u0 * P.u0);
     p.vel = vec4f(m.xyz, mix(p.vel.w, clamp(left, -0.3, 1.3), 0.2));
     let hi = vec3f(f32(P.nx), f32(P.ny), f32(P.nz)) - 2.0;
@@ -554,8 +583,11 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     }
   }
   if (fresh) {
-    let s = i * 31u + P.frame * 7919u;
-    let at = release(i, s);
+    let s = mixed(i + mixed(P.frame));
+    var at = release(i, s);
+    // Blur the edges of the squares, bouncing off the sides of the window
+    let blur = vec2f(rand(s + 40u) + rand(s + 41u) - 1.0, rand(s + 42u) + rand(s + 43u) - 1.0) * 1.6 / vec2f(${GY}.0, ${GZ}.0);
+    let to = 1.0 - abs(1.0 - abs(at.xy + blur)); at = vec3f(to, at.z);
     p.home = vec4f(at.z, 0.0, 0.0, 0.0);
     p.pos = vec4f(1.0 + rand(s + 30u) * P.steps * P.u0, mix(P.emitLo, P.emitHi, at.xy), 1.0);
     p.vel = vec4f(P.u0, 0.0, 0.0, 1.0);
@@ -593,7 +625,7 @@ struct R { @builtin(position) p: vec4f, @location(0) w: vec3f, @location(1) q: v
   return vec4f(col, 1.0);
 }
 @fragment fn roadF(m: M) -> @location(0) vec4f {
-  let s = C.base.w; let q = m.w.xy / s; let d = abs(fract(q - 0.5) - 0.5) / fwidth(q);
+  let s = C.base.w; let q = (m.w.xy - vec2f(C.bg.w, 0.0)) / s; let d = abs(fract(q - 0.5) - 0.5) / fwidth(q);
   let line = 1.0 - min(min(d.x, d.y), 1.0);
   let far = smoothstep(14.0, 30.0, length(m.w.xy) / s);
   return vec4f(mix(mix(C.bg.rgb, C.base.rgb, 0.08 + 0.16 * line), C.bg.rgb, far), 1.0);
@@ -667,10 +699,10 @@ export class Live {
     this.lay = lay;
     const [nx, ny, nz] = lay.dims, n = nx * ny * nz;
     const solid = (scene.sealed === false ? voxelizeOpen : voxelize)(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims);
-    const flags = flagCells(solid, lay.dims, scene.ground);
+    const flags = flagCells(solid, lay.dims, scene.ground, scene.still);
     const seen = new Uint8Array(ny * nz);
     for (let c = 0; c < n; c++) if (flags[c] === SOLID) seen[Math.floor(c / nx)] = 1;
-    const near = surface(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims, flags, this.grip, scene.wheels, scene.owner);
+    const near = surface(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims, flags, this.grip, scene.wheels, scene.owner, scene.still);
     this.frontal = seen.reduce((a, b) => a + b, 0);
     if (!this.frontal) throw new Error('This model is too thin for the live view.');
 
@@ -679,7 +711,7 @@ export class Live {
     const shape = new Float32Array(96), cell = (q, k) => (q - lay.origin[k]) / lay.dx;
     for (const { c, axis, r, w: wide, k, S: m } of hubs) {
       const C = c.map(cell), R = m.bore / lay.dx, far = Math.ceil(r / lay.dx);
-      shape.set([...C, r / lay.dx, axis[0], axis[1], m.at / lay.dx, R, m.hub / lay.dx, m.half / lay.dx, m.thick / lay.dx, 0], k * 12);
+      shape.set([...C, r / lay.dx, axis[0], axis[1], m.at / lay.dx, R, m.hub / lay.dx, m.half / lay.dx, m.thick / lay.dx, scene.still ? 0 : 1], k * 12);
       for (let z = Math.max(0, Math.round(C[2]) - far); z <= Math.round(C[2]) + far; z++) for (let y = Math.max(0, Math.round(C[1]) - far); y <= Math.min(ny - 1, Math.round(C[1]) + far); y++) for (let x = Math.round(C[0]) - far; x <= Math.round(C[0]) + far; x++) {
         const v = [x - C[0], y - C[1], z - C[2]], h = v[0] * axis[0] + v[1] * axis[1], i = x + nx * (y + ny * z);
         if (Math.abs(h) > wide / lay.dx / 2 || Math.hypot(v[0] - h * axis[0], v[1] - h * axis[1], v[2]) > R + 0.5) continue;
@@ -705,7 +737,7 @@ export class Live {
       row.fill(W(i) * (3 * eu + 4.5 * eu * eu - uu));
       for (const b of this.f) d.queue.writeBuffer(b, i * n * 4, row);
     });
-    this.params = buf(64, U | C);
+    this.params = buf(80, U | C);
     this.force = buf(16, S | C | GPUBufferUsage.COPY_SRC);
     this.read = buf(16, GPUBufferUsage.MAP_READ | C);
     this.parts = buf(MOST * 48, S | C | GPUBufferUsage.COPY_SRC);
@@ -813,17 +845,18 @@ export class Live {
 
   /** Queue some steps of air and particles. */
   advance(enc, steps) {
-    const { device: d } = this, [nx, ny, nz] = this.lay.dims;
-    const p = new ArrayBuffer(64), u = new Uint32Array(p), f = new Float32Array(p);
+    const { device: d, scene } = this, [nx, ny, nz] = this.lay.dims;
+    const p = new ArrayBuffer(80), u = new Uint32Array(p), f = new Float32Array(p);
     u.set([nx, ny, nz, nx * ny * nz]);
     f.set(this.emit, 4);
     f[8] = steps; u[9] = ++this.frame; f[10] = this.flight; f[11] = U0; u[12] = this.count; f[13] = this.report;
     f[14] = this.nu * U0 / (this.speed * this.lay.dx);        // real air's viscosity, in cells and steps
+    f[15] = 0.25 * (this.sway ?? 0.3); f[16] = this.time % (1e4 * this.flight);
     d.queue.writeBuffer(this.params, 0, p);
     d.queue.writeBuffer(this.force, 0, new Int32Array(4));
     if (this.turn) {
       const road = new Float32Array((TURNS + 1) * 64);
-      for (let k = 0; k <= TURNS; k++) road[k * 64] = (this.time + (k < TURNS ? k + 1 : steps)) * U0;
+      for (let k = 0; k <= TURNS; k++) road[k * 64] = scene.still ? 0 : (this.time + (k < TURNS ? k + 1 : steps)) * U0;
       d.queue.writeBuffer(this.turn, 0, road);
     }
     const wg = [Math.ceil(nx / 8), Math.ceil(ny / 8), Math.ceil(nz / 4)];
@@ -903,7 +936,7 @@ export class Live {
     u.set([camera.position.x, camera.position.y, camera.position.z, 1], 20);
     u.set([w / 2, h / 2, 1.15 * dpr, 0.7 * (this.calm ?? 0.3)], 24);
     u.set([...theme.model, this.gridSize], 28);
-    u.set([...theme.bg, this.time * U0 * this.lay.dx], 32);      // last one: how far the road has moved
+    u.set([...theme.bg, this.scene.still ? 0 : this.time * U0 * this.lay.dx], 32);      // last one: how far the road has moved
     d.queue.writeBuffer(this.cam, 0, u);
     const r = enc.beginRenderPass({
       colorAttachments: [{ view: this.color.createView(), resolveTarget: this.ctx.getCurrentTexture().createView(),

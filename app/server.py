@@ -170,6 +170,20 @@ def clean_wheels(d):
     return out
 
 
+def clean_focus(d):
+    """The box to put the detail in: two corners, in metres."""
+    q = d.get("focus")
+    if not q:
+        return None
+    try:
+        a, b = np.array(q["min"], float), np.array(q["max"], float)
+    except (KeyError, TypeError, ValueError):
+        raise Bad("The focus box isn't valid.")
+    if a.shape != (3,) or b.shape != (3,) or not np.isfinite([*a, *b]).all() or np.abs([*a, *b]).max() > 1e4 or (b - a).min() < 1e-4:
+        raise Bad("The focus box isn't valid.")
+    return dict(min=a.tolist(), max=b.tolist())
+
+
 def clean_params(d):
     rot = np.array(d.get("rotation"), dtype=float)
     if rot.shape != (3, 3) or not np.allclose(rot @ rot.T, np.eye(3), atol=1e-4) or np.linalg.det(rot) < 0:
@@ -184,7 +198,7 @@ def clean_params(d):
                 density=num(d, "density", 0.05, 10, foam.RHO),
                 clearance=num(d, "clearance", 0, 100, 0), ground=bool(d.get("ground")),
                 moving_ground=bool(d.get("moving_ground", True)),
-                wheels=clean_wheels(d) if d.get("ground") else [], wheels_own=bool(d.get("wheels_own")),
+                wheels=clean_wheels(d) if d.get("ground") else [], wheels_own=bool(d.get("wheels_own")), focus=clean_focus(d),
                 pitch=num(d, "pitch", -90, 90, 0), yaw=num(d, "yaw", -180, 180, 0),
                 wing_area=num(d, "wing_area", 1e-8, 1e6) if wing else None)
 

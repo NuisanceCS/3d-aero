@@ -176,7 +176,24 @@ def inside():
     truth("a missing underside stays open", g.hollows(*g.index_mesh(up, 1e-9)) == [])
 
 
-GROUPS = [direct, wrap, holes, mixed, shell, plate, formats, floor, panels, duct, inside]
+def carve():
+    """Cutting out a box must not change the shape."""
+    import samples
+    car = samples.car()
+    v0, f0 = np.array(car.vertices), np.array(car.faces)
+    lo, hi = np.array([1.2, -0.5, 0.3]), np.array([1.9, 0.4, 1.1])
+    v, f, src, there = g.carve(v0, f0, lo, hi)
+    tri = lambda v, f: np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1) / 2
+    A = tri(v, f)
+    check("carved car keeps its area", A.sum(), car.area, 1e-6)
+    check("  and its volume", trimesh.Trimesh(v, f, process=False).volume, car.volume, 1e-6)
+    truth("  and still has no gaps", trimesh.Trimesh(v, f, process=False).is_watertight)
+    truth("  every piece came from the right triangle", np.allclose(np.bincount(src, A, len(f0)), tri(v0, f0)))
+    p = v[f]
+    truth("  nothing sticks out of the box", there.any() and (p[there] > lo - 1e-6).all() and (p[there] < hi + 1e-6).all())
+
+
+GROUPS = [direct, wrap, holes, mixed, shell, plate, formats, floor, panels, duct, inside, carve]
 want = sys.argv[1:]          # run only the named groups, or all of them
 for fn in GROUPS:
     if not want or fn.__name__ in want:

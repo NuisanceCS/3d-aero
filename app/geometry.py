@@ -673,6 +673,44 @@ def hollows(v, f, half=False):
     return out
 
 
+def carve(v, f, lo, hi):
+    """Cut the surface along the sides of a box. Returns points, triangles, which old triangle each came from,
+    and which are inside. The shape stays the same, and neighbours still share their corners."""
+    v, f, src = np.asarray(v, float), np.asarray(f), np.arange(len(f))
+    tiny = 1e-7 * float((v.max(0) - v.min(0)).max())
+    for k in range(3):
+        for at in (lo[k], hi[k]):
+            d = v[:, k] - at
+            d[np.abs(d) < tiny] = 0
+            s = np.sign(d)[f]
+            cross = (s.min(1) < 0) & (s.max(1) > 0)
+            if not cross.any():
+                continue
+            t, ts = f[cross], s[cross]
+            # New points where edges cross, one per edge however many triangles use it
+            e = np.sort(np.stack([t, np.roll(t, -1, 1)], 2).reshape(-1, 2), axis=1)
+            cut = d[e[:, 0]] * d[e[:, 1]] < 0
+            u, back = np.unique(e[cut], axis=0, return_inverse=True)
+            w = (d[u[:, 0]] / (d[u[:, 0]] - d[u[:, 1]]))[:, None]
+            new = np.full(len(e), -1)
+            new[cut] = len(v) + back.ravel()
+            v = np.concatenate([v, v[u[:, 0]] * (1 - w) + v[u[:, 1]] * w])
+            tris, own = [], []
+            for q, sg, m, o in zip(t, ts, new.reshape(-1, 3), src[cross]):
+                rim, side = [], []                       # walk round it, adding the new points
+                for a in range(3):
+                    rim.append(q[a]); side.append(sg[a])
+                    if m[a] >= 0:
+                        rim.append(m[a]); side.append(0)
+                for keep in (-1, 1):
+                    p = [c for c, g in zip(rim, side) if g != -keep]
+                    for a in range(1, len(p) - 1):
+                        tris.append((p[0], p[a], p[a + 1])); own.append(o)
+            f, src = np.concatenate([f[~cross], np.array(tris)]), np.concatenate([src[~cross], own])
+    c = v[f].mean(1)
+    return v, f, src, ((c > lo) & (c < hi)).all(1)
+
+
 def write_stl(path, v, f, name="model"):
     p = v[f].astype(np.float32)
     n = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])

@@ -7,6 +7,8 @@ import { LineMaterial } from '/vendor/lines/LineMaterial.js';
 import { Arranger } from '/arrange.js';
 import { guess } from '/orient.js';
 import { guessWheels, placeWheels, wheelMesh, ownerOf } from '/wheels.js';
+import { FocusBox } from '/focus.js';
+import { airMap, bestSpot, filled, wingShape } from '/wing.js';
 import { WheelDrag } from '/wheeldrag.js';
 
 const dark = matchMedia('(prefers-color-scheme: dark)');
@@ -71,7 +73,8 @@ function clear() {
   stage.remove(arranger.group);
   stage.traverse(o => { o.geometry?.dispose(); o.material?.dispose?.(); });
   stage.clear();
-  floor = null;
+  floor = wing = null;
+  focusBox?.hide();
   particles = calmLines = null;
 }
 
@@ -134,7 +137,7 @@ let focus = new THREE.Box3(new THREE.Vector3(-1, -1, 0), new THREE.Vector3(1, 1,
 export function fit(mode) {
   const c = focus.getCenter(new THREE.Vector3()), r = focus.getSize(new THREE.Vector3()).length() / 2;
   const d = r / Math.sin(camera.fov * Math.PI / 360) * (camera.aspect < 1.2 ? 1.35 : 1.08);
-  const dir = mode === 'side' ? new THREE.Vector3(0, -1, 0.02) : mode === 'top' ? new THREE.Vector3(-0.001, -0.02, 1)
+  const dir = mode === 'side' ? new THREE.Vector3(0, -1, 0.02) : mode === 'wing' ? new THREE.Vector3(0.3, -1, 0.16) : mode === 'top' ? new THREE.Vector3(-0.001, -0.02, 1)
     : new THREE.Vector3(mode === 'drag' ? 0.72 : -0.72, -0.8, 0.45);        // drag: from behind, where most suction is
   controls.target.copy(c);
   camera.position.copy(c).addScaledVector(dir.normalize(), d);
@@ -226,6 +229,120 @@ function drawWheels() {
     }
   }
 }
+// ---- the focus box. Kept in the file's own coordinates, so it stays on the same part when a car is imported again with changes
+let focusBox = null, focusSaid = () => {};
+/** spec: { c: middle in the file, size: metres } or null for the default spot. */
+export function showFocus(spec, said) {
+  focusSaid = said;
+  const all = body ? new THREE.Box3().setFromObject(body) : placed.box, L = all.max.x - all.min.x, H = all.max.z - all.min.z, b = new THREE.Box3();
+  const near = all.clone().expandByScalar(0.1 * L), c = spec && new THREE.Vector3(...spec.c).applyMatrix4(placed.matrix);
+  if (c && near.containsPoint(c)) b.setFromCenterAndSize(c, new THREE.Vector3(...spec.size));
+  else b.set(new THREE.Vector3(all.max.x - 0.15 * L, all.min.y - 0.02 * L, all.min.z + 0.5 * H), new THREE.Vector3(all.max.x + 0.02 * L, all.max.y + 0.02 * L, all.min.z + 0.92 * H));
+  focusBox.show(stage, b, all, '#f2b33d');
+  tellFocus(b, false);
+}
+function tellFocus(b, done) {
+  const c = b.getCenter(new THREE.Vector3()).applyMatrix4(placed.matrix.clone().invert());
+  focusSaid({ c: c.toArray(), size: b.getSize(new THREE.Vector3()).toArray() }, done);
+}
+/** Its corners in the tunnel, for the solver. */
+export const focusCorners = () => focusBox.box && { min: focusBox.box.min.toArray(), max: focusBox.box.max.toArray() };
+
+// ---- trying a wing in the recorded air
+let wing = null;           // { map, mesh, plane, spot, say }
+function putWing(p) {
+  if (!wing || !p) return;
+  wing.spot = p;
+  wing.mesh.position.set(p.x, 0, p.z);
+  wing.mesh.rotation.y = -p.angle * Math.PI / 180;       // lined up with the air that reaches it
+  wing.say(p);
+}
+{
+  const ray = new THREE.Raycaster();
+  let held = false;
+  const reach = e => {
+    const b = canvas.getBoundingClientRect();
+    ray.setFromCamera(new THREE.Vector2((e.clientX - b.left) / b.width * 2 - 1, 1 - (e.clientY - b.top) / b.height * 2), camera);
+    return ray;
+  };
+  const middle = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit = new THREE.Vector3();
+  canvas.parentElement.addEventListener('pointerdown', e => {
+    if (!wing || e.button !== 0 || e.target !== canvas || !reach(e).intersectObject(wing.grip, false).length) return;
+    e.stopPropagation(); e.preventDefault();
+    const p = ray.ray.intersectPlane(middle, hit);
+    held = p ? { x: p.x - wing.spot.x, z: p.z - wing.spot.z } : { x: 0, z: 0 };
+    controls.enabled = false; canvas.style.cursor = 'grabbing';
+  }, true);
+  addEventListener('pointermove', e => {
+    if (!wing) return;
+    if (!held) { if (e.target === canvas && !e.buttons) canvas.style.cursor = reach(e).intersectObject(wing.grip, false).length ? 'grab' : ''; return; }
+    if (reach(e).ray.intersectPlane(middle, hit)) putWing(wing.map.at(hit.x - held.x, hit.z - held.z));
+  });
+  for (const k of ['pointerup', 'pointercancel']) addEventListener(k, () => {
+    if (!held) return;
+    held = false; controls.enabled = true; canvas.style.cursor = '';
+  });
+}
+/** Colour the air by how well a wing would work in it, and put one at the best spot. */
+function wingMap(d, box, say) {
+  const m = airMap(d);
+  if (!m) return void say(null);
+  const n = m.nx * m.nz, P = new Float32Array(n * 3), C = new Float32Array(n * 4), q = filled(m), rgb = paint(q, 0, 1, 1.5, true), idx = [];
+  for (let j = 0; j < m.nz; j++) for (let i = 0; i < m.nx; i++) {
+    const k = j * m.nx + i, ok = isFinite(q[k]);
+    P.set([m.x0 + i * m.step, 0, m.z0 + j * m.step], k * 3);
+    C.set(ok ? [rgb[k * 3], rgb[k * 3 + 1], rgb[k * 3 + 2], 0.85] : [0, 0, 0, 0], k * 4);
+    if (i && j) {
+      const s = [k - m.nx - 1, k - m.nx, k, k - 1];
+      if (s.every(c => isFinite(q[c]))) idx.push(s[0], s[1], s[2], s[0], s[2], s[3]);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(P, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(C, 4));
+  g.setIndex(idx);
+  stage.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide })));
+  const line = [];
+  m.floor.forEach((z, i) => { const x = m.x0 + i * m.step; if (z != null && x > (box.min.x + box.max.x) / 2) line.push(x, 0, z); });
+  if (line.length > 3) {
+    const lg = new LineSegmentsGeometry(), seg = [];
+    for (let i = 0; i + 5 < line.length; i += 3) seg.push(...line.slice(i, i + 6));
+    lg.setPositions(seg);
+    const mat = new LineMaterial({ linewidth: 2.5, color: dark.matches ? '#ffffff' : '#191919' });
+    mat.resolution.set(canvas.clientWidth, canvas.clientHeight);
+    stage.add(new LineSegments2(lg, mat));
+  }
+  const L = box.max.x - box.min.x, chord = 0.06 * L, span = 0.8 * (box.max.y - box.min.y);
+  const mesh = new THREE.Mesh(wingShape(chord, span), new THREE.MeshStandardMaterial({ color: '#f2b33d', roughness: 0.5 }));
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(chord * 1.3, span, chord * 0.8), new THREE.MeshBasicMaterial({ visible: false }));
+  mesh.add(grip); stage.add(mesh);
+  wing = { map: m, mesh, grip, say };
+  putWing(bestSpot(m, box.max.x, chord) || m.at(box.max.x, box.max.z + chord) || m.at(m.x0 + (m.nx - 2) * m.step, m.z0 + (m.nz - 2) * m.step));
+}
+
+/** An arrow over each axle for how hard the air presses it down or lifts it. axles: [{x, lift, name}] in newtons. */
+function axleArrows(axles, box) {
+  const L = box.max.x - box.min.x, most = Math.max(...axles.map(a => Math.abs(a.lift)), 1e-9);
+  for (const a of axles) {
+    const len = L * (0.06 + 0.22 * Math.abs(a.lift) / most), up = a.lift > 0, z = box.max.z + 0.04 * L;
+    const col = new THREE.Color(up ? '#dc3c3d' : dark.matches ? '#338ced' : '#1b64be');
+    const m = new THREE.ArrowHelper(new THREE.Vector3(0, 0, up ? 1 : -1), new THREE.Vector3(a.x, 0, up ? z : z + len), len, col, 0.05 * L, 0.035 * L);
+    m.line.visible = false;
+    const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.008 * L, 0.008 * L, len - 0.05 * L).rotateX(Math.PI / 2), new THREE.MeshBasicMaterial({ color: col }));
+    rod.position.set(a.x, 0, up ? z + (len - 0.05 * L) / 2 : z + 0.05 * L + (len - 0.05 * L) / 2);
+    const cv = document.createElement('canvas'), t = cv.getContext('2d');
+    cv.width = 512; cv.height = 144;
+    t.textAlign = 'center'; t.fillStyle = dark.matches ? '#efefef' : '#191919';
+    t.font = '600 52px "Segoe UI", sans-serif'; t.fillText(a.name, 256, 56);
+    t.font = '52px "Segoe UI", sans-serif'; t.fillText(a.text, 256, 122);
+    const tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false }));
+    tag.material.map.colorSpace = THREE.SRGBColorSpace;
+    tag.scale.set(0.36 * L, 0.36 * L * 144 / 512, 1); tag.position.set(a.x, 0, z + len + 0.07 * L);
+    stage.add(m, rod, tag);
+  }
+}
+
+focusBox = new FocusBox({ host: canvas.parentElement, canvas, camera, controls, body: () => body, changed: tellFocus, busy: () => !!live });
 const wheelDrag = new WheelDrag({ host: canvas.parentElement, canvas, camera, controls, wheels: () => live ? null : wheels?.list, body: () => body });
 /** Let wheels be dragged. fn gets (start, axle, metres along the car, metres inwards) and answers what to say about it. */
 export const onWheels = fn => { wheelDrag.moved = fn; };
@@ -382,9 +499,9 @@ function drift(t) {
   attr.needsUpdate = true;
 }
 
-/** How hard each spot holds the model back: its pressure, times how squarely it faces along the wind. */
-function holding(cp, normals) {       // the solver's faces point into the model
-  return cp.map((p, i) => p * normals[i * 3]);
+/** Push of the air on each spot along one axis: its pressure, times how squarely it faces that way. */
+function push(cp, normals, axis) {       // the solver's faces point into the model
+  return cp.map((p, i) => p * normals[i * 3 + axis]);
 }
 /** The air left slowed down behind the model, on the middle slice, in the colours of the live wind. */
 function wake(d, box) {
@@ -402,7 +519,8 @@ function wake(d, box) {
   g.setAttribute('color', new THREE.BufferAttribute(c, 4));
   stage.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide })));
 }
-export function showResult(d, mode, onGround, refit) {
+/** more: { axles, say } for the downforce arrows and the wing map. */
+export function showResult(d, mode, onGround, refit, more = {}) {
   clear();
   wheelDrag.moved = null;            // these wheels are part of the picture, not something to grab
   const g = new THREE.BufferGeometry();
@@ -411,8 +529,9 @@ export function showResult(d, mode, onGround, refit) {
   g.computeVertexNormals();
   g.computeBoundingBox();
   const mat = grey();
-  if (mode === 'pressure' || mode === 'drag') {
-    const v = mode === 'drag' ? holding(d.body_cp, g.attributes.normal.array) : d.body_cp, top = mode === 'drag' ? 0.5 : 0.8;
+  const skin = { pressure: 0.8, drag: 0.5, down: 0.8 }[mode];
+  if (skin) {
+    const top = skin, v = mode === 'pressure' ? d.body_cp : push(d.body_cp, g.attributes.normal.array, mode === 'drag' ? 0 : 2);
     g.setAttribute('color', new THREE.BufferAttribute(paint(v, -top, 0, top), 3));
     mat.vertexColors = true;
     mat.color.set('#ffffff');
@@ -428,13 +547,17 @@ export function showResult(d, mode, onGround, refit) {
     s.setAttribute('color', new THREE.BufferAttribute(paint(d[mode + '_u'], 0, 1, 1.6, true), 3));
     stage.add(new THREE.Mesh(s, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide })));
   }
-  if (mode === 'pressure' || mode === 'drag') windArrow(box);
+  if (skin) windArrow(box);
+  if (mode === 'down' && more.axles) axleArrows(more.axles, box);
+  if (mode === 'wing') wingMap(d, box, more.say);
   if (mode === 'drag' && d.side_pos) wake(d, box);
   focus = box.clone();
   const L = box.max.x - box.min.x;
   if (mode === 'drag') focus.max.x += L * 0.25;
-  else focus.min.x -= L * 0.3;
-  if (mode !== 'pressure' && mode !== 'drag') focus.max.x += L * 0.6;
+  else if (mode !== 'wing') focus.min.x -= L * 0.3;
+  if (mode === 'wing') focus.max.z += L * 0.08;
+  else if (!skin) focus.max.x += L * 0.6;
+  if (mode === 'down' && more.axles) focus.max.z += L * 0.2;
   if (refit) fit(mode);
 }
 
