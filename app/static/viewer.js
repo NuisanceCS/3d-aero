@@ -6,6 +6,7 @@ import { LineSegmentsGeometry } from '/vendor/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from '/vendor/lines/LineMaterial.js';
 import { Arranger } from '/arrange.js';
 import { guess } from '/orient.js';
+import { guessWheels, placeWheels, wheelMesh, ownerOf } from '/wheels.js';
 
 const dark = matchMedia('(prefers-color-scheme: dark)');
 const still = matchMedia('(prefers-reduced-motion: reduce)');
@@ -180,7 +181,44 @@ export function measure(rot) {
   }
   return { lo, hi, size: hi.map((h, k) => h - lo[k]) };
 }
-export function showModel({ rot, scale, onGround, gap }, refit) {
+/** Points of the model in the car's own frame, before any nose-up or side wind. */
+function carFrame(rot, scale) {
+  const m = measure(rot), c = [(m.lo[0] + m.hi[0]) / 2, (m.lo[1] + m.hi[1]) / 2, m.lo[2]];
+  return { size: m.size.map(x => x * scale), to: p => rot.map((r, k) => (r[0] * p[0] + r[1] * p[1] + r[2] * p[2] - c[k]) * scale),
+    back: p => { const q = p.map((x, k) => x / scale + c[k]); return [0, 1, 2].map(k => rot[0][k] * q[0] + rot[1][k] * q[1] + rot[2][k] * q[2]); } };
+}
+export function fitWheels(rot, scale, own) {
+  const f = carFrame(rot, scale), p = new Float32Array(model.pos.length);
+  for (let i = 0; i < p.length; i += 3) p.set(f.to([model.pos[i], model.pos[i + 1], model.pos[i + 2]]), i);
+  return { ...guessWheels(p, model.idx, f.size, own), length: f.size[0] };
+}
+let wheels = null;       // { list, own } in world space
+export const wheelList = () => wheels?.list || null;
+function drawWheels() {
+  const dim = dark.matches;
+  for (const w of wheels.list) {
+    const turn = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(...w.axis));
+    const add = (g, color, at = [0, 0, 0]) => {
+      const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color, roughness: 0.8 }));
+      m.position.set(...at).applyQuaternion(turn).add(new THREE.Vector3(...w.c));
+      m.quaternion.copy(turn);
+      stage.add(m);
+    };
+    if (wheels.own) {        // the model's own wheel: just show which part will spin
+      for (const s of [-1, 1]) add(new THREE.TorusGeometry(w.r * 1.03, w.r * 0.02, 8, 64).rotateX(Math.PI / 2), dim ? '#338ced' : '#1b64be', [0, s * w.w * 0.52, 0]);
+      continue;
+    }
+    const k = wheelMesh({ ...w, c: [0, 0, 0], axis: [0, 1, 0] }), g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(k.pos, 3)); g.setIndex(k.idx);
+    const flat = g.toNonIndexed(); flat.computeVertexNormals();
+    add(flat, dim ? '#3b3f43' : '#5d6266');
+    for (const s of [-1, 1]) {
+      add(new THREE.TorusGeometry(w.r * 0.66, w.r * 0.035, 8, 48).rotateX(Math.PI / 2), '#a4aab0', [0, s * w.w * 0.5, 0]);
+      for (let i = 0; i < 5; i++) add(new THREE.BoxGeometry(w.r * 0.62, w.w * 0.04, w.r * 0.13).translate(w.r * 0.31, 0, 0).rotateY(i * 0.4 * Math.PI), '#a4aab0', [0, s * w.w * 0.5, 0]);
+    }
+  }
+}
+export function showModel({ rot, scale, onGround, gap, wheel }, refit) {
   clear();
   const m = measure(rot);
   if (!body) {
@@ -202,6 +240,13 @@ export function showModel({ rot, scale, onGround, gap }, refit) {
     new THREE.Vector3(-m.size[0] / 2 * scale, -m.size[1] / 2 * scale, m.lo[2] * scale + dz),
     new THREE.Vector3(m.size[0] / 2 * scale, m.size[1] / 2 * scale, m.hi[2] * scale + dz));
   placed = { matrix: M, box, ground: onGround };
+  wheels = null;
+  if (wheel && onGround) {
+    const f = carFrame(wheel.rot, scale), at = p => new THREE.Vector3(...f.back(p)).applyMatrix4(M).toArray();
+    wheels = { list: placeWheels(wheel, f.size, at, wheel.yaw), own: wheel.own };
+    drawWheels();
+    if (!wheel.own) for (const w of wheels.list) box.expandByPoint(new THREE.Vector3(w.c[0] - w.r, w.c[1], 0)).expandByPoint(new THREE.Vector3(w.c[0] + w.r, w.c[1], 2 * w.r));
+  }
   if (arranger.on) {
     const f = measure([[1, 0, 0], [0, 1, 0], [0, 0, 1]]), R = Math.hypot(...f.size) / 2 * scale * 1.06;
     ground(box, onGround ? 0 : box.min.z - 0.2 * R, true);
@@ -226,7 +271,25 @@ export function liveScene() {
   for (let i = 0; i < pos.length; i += 3) {
     v.fromArray(model.pos, i).applyMatrix4(placed.matrix).toArray(pos, i);
   }
-  return { pos, idx: model.idx, sealed: model.sealed, ground: placed.ground,
+  let all = pos, idx = model.idx, owner = null;
+  if (wheels) {
+    const n = model.idx.length / 3, P = i => [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
+    if (wheels.own) owner = Int8Array.from({ length: n }, (_, t) => ownerOf(wheels.list, [P(idx[t * 3]), P(idx[t * 3 + 1]), P(idx[t * 3 + 2])]));
+    else {
+      const ps = [...wheels.list.map(wheelMesh)], own = [];
+      let at = pos.length / 3;
+      all = new Float32Array(pos.length + ps.reduce((s, w) => s + w.pos.length, 0)); all.set(pos);
+      idx = new Uint32Array(model.idx.length + ps.reduce((s, w) => s + w.idx.length, 0)); idx.set(model.idx);
+      let q = model.idx.length;
+      ps.forEach((w, k) => {
+        all.set(w.pos, at * 3); idx.set(w.idx.map(i => i + at), q);
+        at += w.pos.length / 3; q += w.idx.length;
+        for (let i = 0; i < w.idx.length / 3; i++) own.push(k);
+      });
+      owner = new Int8Array(n + own.length).fill(-1); owner.set(own, n);
+    }
+  }
+  return { pos: all, idx, sealed: model.sealed, ground: placed.ground, wheels: wheels?.list, own: wheels?.own, owner,
     box: { min: placed.box.min.toArray(), max: placed.box.max.toArray() } };
 }
 export function setLive(sim, speed) { live = sim; if (speed) liveSpeed = speed; }

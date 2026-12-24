@@ -152,6 +152,22 @@ def get(store, i):
     return store[i]
 
 
+def clean_wheels(d):
+    """Up to 8 wheels: hub position, axle direction, radius and width, in metres."""
+    out = []
+    for w in (d.get("wheels") or [])[:8]:
+        try:
+            c, a = [float(x) for x in w["c"]], [float(x) for x in w["axis"]]
+            r, t = float(w["r"]), float(w["w"])
+        except (KeyError, TypeError, ValueError):
+            raise Bad("The wheel sizes don't make sense.")
+        if len(c) != 3 or len(a) != 3 or not np.isfinite([*c, *a, r, t]).all() or not (1e-4 < r < 100 and 1e-4 < t < 100) \
+                or max(map(abs, c)) > 1e4 or abs(np.hypot(a[0], a[1]) - 1) > 1e-3 or a[2]:
+            raise Bad("The wheel sizes don't make sense.")
+        out.append(dict(c=c, axis=a, r=r, w=t))
+    return out
+
+
 def clean_params(d):
     rot = np.array(d.get("rotation"), dtype=float)
     if rot.shape != (3, 3) or not np.allclose(rot @ rot.T, np.eye(3), atol=1e-4) or np.linalg.det(rot) < 0:
@@ -166,6 +182,7 @@ def clean_params(d):
                 density=num(d, "density", 0.05, 10, foam.RHO),
                 clearance=num(d, "clearance", 0, 100, 0), ground=bool(d.get("ground")),
                 moving_ground=bool(d.get("moving_ground", True)),
+                wheels=clean_wheels(d) if d.get("ground") else [], wheels_own=bool(d.get("wheels_own")),
                 pitch=num(d, "pitch", -90, 90, 0), yaw=num(d, "yaw", -180, 180, 0),
                 wing_area=num(d, "wing_area", 1e-8, 1e6) if wing else None)
 

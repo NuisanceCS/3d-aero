@@ -42,6 +42,21 @@ function rotation(tilt = true) {
 const grounded = () => kind === 'car';
 const speedMs = () => n('speed') * parseFloat($('speedUnit').value);
 
+let wheelMode = 'none', wheelSure = true;
+const WHEEL = { none: 'Nothing spins.', add: 'Four wheels that spin at road speed.', own: 'The ringed parts of your model spin at road speed.' };
+const WHEELS = ['whD', 'whW', 'whF', 'whR', 'whI'];
+/** Wheel sizes for the viewer, in metres, with axles measured from the middle of the car. */
+function wheelSpec() {
+  if (wheelMode === 'none' || !grounded()) return null;
+  const half = V.measure(rotation(false)).size[0] * scale / 2, [d, width, front, rear, inset] = WHEELS.map(k => n(k) / 1000);
+  return d > 0 && width > 0 ? { d, width, front: front - half, rear: rear - half, inset, rot: rotation(false), yaw: rad(n('yaw')), own: wheelMode === 'own' } : null;
+}
+function fitWheels() {
+  const g = V.fitWheels(rotation(false), scale, wheelMode === 'own'), mm = x => Math.round(x * 1000);
+  wheelSure = g.sure;
+  [g.d, g.width, g.front + g.length / 2, g.rear + g.length / 2, g.inset].forEach((x, k) => { $(WHEELS[k]).value = mm(x); });
+  if (wheelMode === 'add') $('gap').value = mm(g.lift);
+}
 const KIND = {
   car: 'Sits on a road.',
   plane: 'Flies in open air. Drag and lift are rated against wing area.',
@@ -61,6 +76,8 @@ function syncPanel() {
   $('qualityNote').textContent = QUAL[quality];
   $('groundOpts').hidden = !grounded();
   $('wingRow').hidden = kind !== 'plane';
+  $('wheelSec').hidden = !grounded(); $('wheelOpts').hidden = wheelMode === 'none';
+  press('wheels', wheelMode); $('wheelNote').textContent = WHEEL[wheelMode] + (wheelMode !== 'none' && !wheelSure ? ' I couldn\'t find where they go, so check these.' : '');
   $('pitchName').textContent = kind === 'plane' ? 'Angle of attack' : 'Nose up';
 }
 const lenUnit = () => parseFloat($('lenUnit').value);
@@ -77,7 +94,7 @@ function preview(refit) {
   if (!modelId || modelVer == null) return;
   stopLive();
   shown = null;
-  V.showModel({ rot: rotation(!arranging), scale, onGround: grounded(), gap: n('gap') / 1000 }, refit);
+  V.showModel({ rot: rotation(!arranging), scale, onGround: grounded(), gap: n('gap') / 1000, wheel: arranging ? null : wheelSpec() }, refit);
   $('modes').hidden = $('legend').hidden = true;
 }
 function suggestName() {
@@ -157,6 +174,16 @@ function angles() {
   suggestName();
 }
 $('gap').oninput = () => preview(false);
+$('wheels').onclick = e => {
+  const v = e.target.dataset.v;
+  if (!v || v === wheelMode) return;
+  if (v === 'none' && wheelMode === 'add') $('gap').value = 0;
+  wheelMode = v;
+  if (v !== 'none') fitWheels();
+  syncPanel(); preview(false); remember();
+};
+$('whFit').onclick = () => { fitWheels(); syncPanel(); preview(false); remember(); };
+for (const k of WHEELS) $(k).oninput = () => preview(false);
 $('air').onchange = () => { if ($('air').value === 'custom') $('rho').focus(); else $('rho').value = $('air').value; };
 $('rho').oninput = syncAir;
 function syncAir() { $('air').value = [...$('air').options].find(o => +o.value === n('rho'))?.value || 'custom'; }
@@ -180,10 +207,10 @@ $('len').onchange = () => { syncSize(true); preview(true); };
 $('name').oninput = () => { nameTouched = $('name').value.trim() !== ''; };
 
 // Each model's setup is remembered on this PC
-const KEEP = ['pitch', 'yaw', 'gap', 'speed', 'speedUnit', 'wing', 'lenUnit', 'rho'];
+const KEEP = ['pitch', 'yaw', 'gap', 'speed', 'speedUnit', 'wing', 'lenUnit', 'rho', ...WHEELS];
 function remember() {
   if (!modelId || modelVer == null) return;
-  const o = { kind, base, scale };
+  const o = { kind, base, scale, wheelMode };
   for (const k of KEEP) o[k] = $(k).value;
   localStorage.setItem('setup-' + modelId, JSON.stringify(o));
 }
@@ -233,7 +260,7 @@ function selectModel(id) {
     setArranging(false, false);
     base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]; guessed = null;
     $('pitch').value = $('yaw').value = $('pitchSlide').value = $('yawSlide').value = 0;
-    nameTouched = false; modelVer = null;
+    nameTouched = false; modelVer = null; wheelMode = 'none'; $('gap').value = 0;
     showFix(state.models.find(x => x.id === id)?.options || {});
   } else if (modelVer != null) { runId = null; preview(true); }
   modelId = id; runId = null;
@@ -254,7 +281,7 @@ async function loadModel() {
     if (first) {
       scale = m.report.unit;
       if (kept) {
-        ({ kind, base, scale } = kept);
+        ({ kind, base, scale, wheelMode = 'none' } = kept); wheelSure = true;
         for (const k of KEEP) if (kept[k] != null) $(k).value = kept[k];
         for (const k of ['pitch', 'yaw']) $(k + 'Slide').value = n(k);
         syncAir();
@@ -296,6 +323,7 @@ $('run').onclick = async () => {
     const r = await post('runs', {
       model: modelId, name: $('name').value.trim(), rotation: rotation(), scale, speed: sp, density: n('rho'), kind, quality,
       ground: grounded(), moving_ground: $('moving').checked, clearance: grounded() ? n('gap') / 1000 : 0,
+      wheels: wheelMode === 'none' ? null : V.wheelList(), wheels_own: wheelMode === 'own',
       pitch: n('pitch'), yaw: n('yaw'), wing_area: kind === 'plane' && n('wing') > 0 ? n('wing') : null });
     runId = r.id; nameTouched = false; suggestName();
     await poll();
@@ -375,7 +403,8 @@ async function startLive() {
     $('live3d').hidden = false;
     live = await Live.create($('live3d'), V.liveScene(), {
       count: +$('count').value,
-      budget: kind === 'plane' ? 7e6 : 4e6,           // wings are thin, so they need smaller cells
+      budget: kind === 'plane' ? 7e6 : 6e6,           // wings are thin, so they need smaller cells
+      grip: kind !== 'plane', speed: speedMs(), nu: 1.48e-5 * 1.225 / Math.max(0.05, n('rho')),
       onLost: () => { stopLive(); notice('The graphics card stopped the live wind. Press Play to try again.', 'bad'); } });
     live.running = true;
     V.setLive(live, speedMs);

@@ -57,6 +57,22 @@
     <input id="yawSlide" type="range" min="-45" max="45" step="1" value="0" aria-label="Side wind angle">
   </section>
 
+  <section id="wheelSec">
+    <h2>Wheels</h2>
+    <div class="seg" id="wheels" role="group" aria-label="Wheels">
+      <button data-v="none">None</button><button data-v="add">Add wheels</button><button data-v="own">Has wheels</button>
+    </div>
+    <p id="wheelNote" class="hint"></p>
+    <div id="wheelOpts" hidden>
+      <label class="field"><span>Diameter</span><span class="unit"><input id="whD" type="number" step="5" min="1"><i>mm</i></span></label>
+      <label class="field"><span>Width</span><span class="unit"><input id="whW" type="number" step="5" min="1"><i>mm</i></span></label>
+      <label class="field"><span>Front axle, from nose</span><span class="unit"><input id="whF" type="number" step="10"><i>mm</i></span></label>
+      <label class="field"><span>Rear axle, from nose</span><span class="unit"><input id="whR" type="number" step="10"><i>mm</i></span></label>
+      <label class="field"><span>Inset from body side</span><span class="unit"><input id="whI" type="number" step="5"><i>mm</i></span></label>
+      <button id="whFit">Fit to the car again</button>
+    </div>
+  </section>
+
   <section>
     <h2>Size</h2>
     <label class="field"><span>Length</span>

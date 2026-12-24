@@ -6,18 +6,19 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
 
 1. Drop in a model (STL, OBJ, STEP, 3MF, GLB, PLY, OFF). Its own surface is kept as it is, including game models made of loose panels. Gaps too small for the wind to notice don't matter. To close real openings, tick **Fill openings when adding a model**, or look under **Fix this model** afterwards.
 2. Check which way it faces. The app guesses, then you can drag the rings to turn it, click a ring's label for a quarter turn, or press **Set front** or **Set top** and click that side. Hold Shift while dragging to turn freely instead of in 15° steps. Pick car, plane or other on the left.
-3. Check the size and set the wind speed.
-4. Set the air density if you want something other than sea level. Thinner air means less drag.
-5. Press **Play wind** to watch the air flow around the model live. Particles turn orange and red as the air loses energy, which is where drag comes from. The **Undisturbed air** slider fades out air the model isn't affecting. A few scout particles go first, then most of the rest are sent where the scouts lost energy, so the crowd shows where the drag is, not where there's more air. The **Particles** slider sets how many there are.
-6. Press **Measure drag** to get the numbers. This takes a few minutes.
-7. Tick two or more tests to compare them.
+3. For a car, choose its wheels. **Add wheels** puts four in the arches and sets the ride height so the tyres touch the road; change the sizes if they don't look right. **Has wheels** finds the wheels already in the model. Both kinds spin at road speed, in Play wind and in Measure drag.
+4. Check the size and set the wind speed.
+5. Set the air density if you want something other than sea level. Thinner air means less drag.
+6. Press **Play wind** to watch the air flow around the model live. Particles turn orange and red as the air loses energy, which is where drag comes from. The **Undisturbed air** slider fades out air the model isn't affecting. A few scout particles go first, then most of the rest are sent where the scouts lost energy, so the crowd shows where the drag is, not where there's more air. The **Particles** slider sets how many there are.
+7. Press **Measure drag** to get the numbers. This takes a few minutes, or longer for a hollow game model on wheels, because the air inside it is worked out too.
+8. Tick two or more tests to compare them.
 
 ## Good to know
 
-- **Play wind** runs a coarse simulation on the graphics card. It's for seeing the flow, not for numbers: on smooth shapes it makes air break away too early. It plays in slow motion, because the graphics card can't work the air out any faster. Air density doesn't change how it looks.
+- **Play wind** runs a coarse simulation on the graphics card. It's for seeing the flow, not for numbers. On cars its drag comes out within about 25% of Measure drag. On round shapes air still breaks away too early. On planes the flow and lift are roughly right, but the live view can't work out their drag. It plays in slow motion, because the graphics card can't work the air out any faster.
 - Compare designs at the same quality setting. Differences between designs are more reliable than any single number.
 - The air is treated as fully turbulent and incompressible, so results are weakest for small, slow models and for wings near stall. Speeds are capped at 100 m/s (224 mph).
-- Wheels don't spin, and nothing flows through radiators or engines unless the model has open ducts.
+- Added wheels are plain solid discs. Real spokes let some air through. Nothing flows through radiators or engines unless the model has open ducts.
 
 ## Folders
 
@@ -26,7 +27,7 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
 | `app` | The app itself |
 | `library`, `runs` | Your models and test results |
 | `solver`, `mpi` | OpenFOAM v2512 (GPL) and Microsoft MPI, unpacked here rather than installed |
-| `tests` | `test_geometry.py` checks importing, `validate.py` checks drag against published figures |
+| `tests` | `test_geometry.py` checks importing, `test_wheels.py` checks wheels, `validate.py` checks drag against published figures |
 
 ## Setting it up from GitHub
 

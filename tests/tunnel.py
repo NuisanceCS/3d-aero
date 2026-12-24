@@ -1,5 +1,5 @@
 """Run one shape through the tunnel from the command line.
-python tests/tunnel.py model.stl speed quality [cores] [key=value ...]   keys: ground, clearance, aoa, out"""
+python tests/tunnel.py model.stl speed quality [cores] [key=value ...]   keys: ground, clearance, aoa, moving, wheels (JSON), own, out"""
 import json
 import sys
 import threading
@@ -14,13 +14,14 @@ import foam  # noqa: E402
 import geometry as g  # noqa: E402
 
 
-def run(path, speed, quality, cores=foam.CORES, ground=0, clearance=0.0, aoa=0.0, moving=1, out=None, quiet=False):
+def run(path, speed, quality, cores=foam.CORES, ground=0, clearance=0.0, aoa=0.0, moving=1, wheels="[]", own=0, out=None, quiet=False):
     v, f, rep = g.prepare(path)
     a = np.radians(float(aoa))       # nose up
     rot = [[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]]
     r = foam.Run(Path(out or ROOT / "runs/_cli" / Path(path).stem), v, f,
                  dict(scale=rep["unit"], rotation=rot, speed=float(speed), ground=int(ground),
-                      clearance=float(clearance), quality=quality, moving_ground=int(moving)), int(cores))
+                      clearance=float(clearance), quality=quality, moving_ground=int(moving),
+                      wheels=json.loads(wheels), wheels_own=int(own)), int(cores))
     box = {}
 
     def go():

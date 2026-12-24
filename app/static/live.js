@@ -3,6 +3,7 @@
 // A lattice Boltzmann solver (D3Q19, regularized collision, Smagorinsky
 // turbulence model) steps the air around a voxel copy of the model while
 // particles ride along in it. It is coarse on purpose, so it can run live.
+// Wheels are walls that move: they pass some of their speed to the air.
 // The numbers people should trust come from the OpenFOAM test instead.
 //
 // Lattice units: one cell, one step, air density 1, wind speed U0.
@@ -13,7 +14,7 @@ const DIRS = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]
   [1, -1, 0], [-1, 1, 0], [1, 0, -1], [-1, 0, 1], [0, 1, -1], [0, -1, 1]];
 const OPP = i => i === 0 ? 0 : i % 2 ? i + 1 : i - 1;
 const W = i => i === 0 ? 1 / 3 : i < 7 ? 1 / 18 : 1 / 36;
-const FLUID = 0, SOLID = 1, WIND = 2, OUTLET = 3, SKIN = 4;   // SKIN: air touching the model
+const FLUID = 0, SOLID = 1, WIND = 2, OUTLET = 3, SKIN = 4, SIDE = 5;   // SKIN: air touching the model
 export const MOST = 200000;             // particles the slider can ask for
 const GY = 32, GZ = 20;                // squares of the release window that keep score
 const SCOUT = 5;                       // one particle in this many is released anywhere, not just where drag is
@@ -65,7 +66,7 @@ export function voxelize(pos, idx, origin, dx, [nx, ny, nz]) {
  *  close by themselves. Real openings stay open. */
 export function voxelizeOpen(pos, idx, origin, dx, dims) {
   const [nx, ny, nz] = dims, n = nx * ny * nz, step = [1, nx, nx * ny], j = [0.00137, 0.00211];
-  const cell = new Uint8Array(n), face = new Map();        // 0 unseen, 1 wall, 2 air
+  const cell = new Uint8Array(n);        // 0 unseen, 1 wall, 2 air
   const p = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
   for (let t = 0; t < idx.length; t += 3) {
     for (let c = 0; c < 3; c++) for (let k = 0; k < 3; k++) p[c][k] = (pos[idx[t + c] * 3 + k] - origin[k]) / dx;
@@ -84,9 +85,6 @@ export function voxelizeOpen(pos, idx, origin, dx, dims) {
         if (k < 1 || k > dims[w] - 2) continue;
         const at = r * step[u] + q * step[v] + k * step[w];
         cell[at] = 1;
-        // remember where the nearest bit of surface is: which axis, and on which side
-        const o = face.get(at);
-        if (!o || Math.abs(h - k) < Math.abs(o[1])) face.set(at, [w, h - k]);
       }
     }
   }
@@ -102,11 +100,27 @@ export function voxelizeOpen(pos, idx, origin, dx, dims) {
     if (z) reach(c - nx * ny); if (z < nz - 1) reach(c + nx * ny);
   }
   // A wall cell whose centre is on the open side of a solid part is really air
-  const solid = new Uint8Array(n);
-  for (let c = 0; c < n; c++) solid[c] = cell[c] === 2 ? 0 : 1;
-  for (const [c, [w, d]] of face) {
-    const s = d > 0 ? step[w] : -step[w];
-    if (cell[c + s] === 0 && cell[c - s] === 2) solid[c] = 0;
+  const solid = new Uint8Array(n), id = new Map();
+  for (let c = 0; c < n; c++) { solid[c] = cell[c] === 2 ? 0 : 1; if (cell[c] === 1) id.set(c, id.size); }
+  const { near } = nearest(pos, idx, origin, dx, dims, id, 4);
+  for (const [c, i] of id) {
+    const [vx, vy, vz, d] = near.subarray(i * 4, i * 4 + 4), x = c % nx, y = Math.floor(c / nx) % ny, z = Math.floor(c / (nx * ny));
+    if (d < 0.01) continue;
+    const air = h => {
+      const X = Math.round(x + vx * h), Y = Math.round(y + vy * h), Z = Math.round(z + vz * h);
+      return X < 0 || Y < 0 || Z < 0 || X >= nx || Y >= ny || Z >= nz || cell[X + nx * (Y + ny * Z)] === 2;
+    };
+    if ((air(1) || air(1.6)) && !air(-d - 0.9) && !air(-d - 1.6)) solid[c] = 0;
+  }
+  // Rods much thinner than a cell, like antennas, would come out many times too thick
+  for (let k = 0; k < 2; k++) {
+    const thin = [];
+    for (const c of id.keys()) if (solid[c]) {
+      let m = 0;
+      for (let i = 1; i < 19; i++) m += solid[c + DIRS[i][0] + nx * (DIRS[i][1] + ny * DIRS[i][2])] || 0;
+      if (m <= 3) thin.push(c);
+    }
+    for (const c of thin) solid[c] = 0;
   }
   return solid;
 }
@@ -115,8 +129,8 @@ export function voxelizeOpen(pos, idx, origin, dx, dims) {
 export function layout(box, ground, budget) {
   const s = [0, 1, 2].map(k => box.max[k] - box.min[k]);
   const sa = Math.min(Math.sqrt(s[1] * s[2]), 1.2 * Math.max(s[2], 0.35 * s[1]));
-  const lo = [box.min[0] - 0.4 * s[0] - 1.0 * sa, box.min[1] - 1.3 * sa, ground ? 0 : box.min[2] - 1.4 * sa];
-  const hi = [box.max[0] + 1.0 * s[0] + 2.2 * sa, box.max[1] + 1.3 * sa, box.max[2] + 1.4 * sa];
+  const lo = [box.min[0] - 0.4 * s[0] - 1.0 * sa, box.min[1] - 2.6 * sa, ground ? 0 : box.min[2] - 2.8 * sa];
+  const hi = [box.max[0] + 1.0 * s[0] + 2.2 * sa, box.max[1] + 2.6 * sa, box.max[2] + 2.8 * sa];
   const vol = [0, 1, 2].reduce((p, k) => p * (hi[k] - lo[k]), 1);
   const dx = Math.cbrt(vol / budget);
   const dims = [0, 1, 2].map(k => Math.max(24, Math.round((hi[k] - lo[k]) / dx / 4) * 4));
@@ -124,10 +138,11 @@ export function layout(box, ground, budget) {
   return { dx, dims, origin: [lo[0], lo[1], ground ? -0.5 * dx : lo[2]] };
 }
 
-function flagCells(solid, [nx, ny, nz]) {
+function flagCells(solid, [nx, ny, nz], ground) {
   const f = new Uint32Array(nx * ny * nz);
   for (let z = 0, c = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++, c++) {
-    if (x === 0 || y === 0 || z === 0 || y === ny - 1 || z === nz - 1) f[c] = WIND;
+    if (x === 0 || (z === 0 && ground)) f[c] = WIND;
+    else if (y === 0 || z === 0 || y === ny - 1 || z === nz - 1) f[c] = SIDE;
     else if (x === nx - 1) f[c] = OUTLET;
     else if (solid[c]) f[c] = SOLID;
     else for (let i = 1; i < 19; i++) {
@@ -137,12 +152,131 @@ function flagCells(solid, [nx, ny, nz]) {
   return f;
 }
 
+/** For each air cell touching the model: which way the real surface faces, and how far away it is (in cells). */
+export function surface(pos, idx, origin, dx, [nx, ny, nz], flags, grip, wheels, owner) {
+  const id = new Map();
+  for (let c = 0; c < flags.length; c++) if (flags[c] === SKIN) id.set(c, id.size);
+  const { near, edge, tri } = nearest(pos, idx, origin, dx, [nx, ny, nz], id, 16);
+  // Tyres turn with the road and drag the air they touch along. The thin wedge where tyre meets road is finer than
+  // these cells and would trap far too much pressure, so the drag-along fades out there.
+  if (owner) for (const [c, i] of id) {
+    const w = wheels[owner[tri[i]]];
+    if (!w) continue;
+    const y1 = near[i * 16 + 3], at = [c % nx, Math.floor(c / nx) % ny, Math.floor(c / (nx * ny))];
+    const [x, y, z] = at.map((q, k) => origin[k] + (q - near[i * 16 + k] * y1) * dx - w.c[k]), k = -U0 / w.r * Math.min(1, Math.max(0, ((w.c[2] + z) / dx - 2) / 2));
+    near.set([w.axis[1] * z * k, -w.axis[0] * z * k, (w.axis[0] * y - w.axis[1] * x) * k], i * 16 + 12);
+    edge[i] = 1;
+  }
+  // Pockets like wheel arches have no free wind nearby to go by, so air just bounces around in them.
+  // A cell is in one if most of what it can see within a few cells is the model.
+  const far = Math.round(nx * 0.055), rays = [];
+  for (const a of [-1, 0, 1]) for (const b of [-1, 0, 1]) for (const e of [-1, 0, 1]) if (a || b || e) rays.push([a, b, e, far / Math.hypot(a, b, e)]);
+  for (const [c, i] of id) {
+    const x = c % nx, y = Math.floor(c / nx) % ny, z = Math.floor(c / (nx * ny));
+    let hit = 0;
+    for (const [a, b, e, len] of rays) for (let h = 1; h <= len; h++) {
+      const X = x + a * h, Y = y + b * h, Z = z + e * h;
+      if (X < 0 || Y < 0 || Z < 0 || X >= nx || Y >= ny || Z >= nz) break;
+      if (flags[X + nx * (Y + ny * Z)] === SOLID) { hit++; break; }
+    }
+    if (hit > 16) edge[i] = 1;
+  }
+  // Where to read the wind for each of these cells: the first free cell straight out from the surface
+  const look = new Uint32Array(near.buffer);
+  for (const [c, i] of id) {
+    const x = c % nx, y = Math.floor(c / nx) % ny, z = Math.floor(c / (nx * ny)), n = near.subarray(i * 16, i * 16 + 3);
+    if (edge[i]) { look[i * 16 + 4] = c; near[i * 16 + 5] = 0; continue; }     // air can't cling round a sharp edge
+    if (grip) { look[i * 16 + 4] = c; near[i * 16 + 5] = 1; continue; }
+    let to = c, y2 = 0, weak = 0;
+    for (let h = 1; h <= 3; h += 0.25) {
+      const X = Math.round(x + n[0] * h), Y = Math.round(y + n[1] * h), Z = Math.round(z + n[2] * h);
+      if (X < 1 || Y < 1 || Z < 1 || X > nx - 2 || Y > ny - 2 || Z > nz - 2) break;
+      const q = X + nx * (Y + ny * Z), k = flags[q];
+      if (k === SOLID) break;
+      if (q === c) continue;
+      const d = near[i * 16 + 3] + (X - x) * n[0] + (Y - y) * n[1] + (Z - z) * n[2];
+      if (k === FLUID || k === WIND) { to = q; y2 = d; break; }
+      if (!weak && d > near[i * 16 + 3] + 0.5) { weak = q; y2 = d; }
+    }
+    if (to === c && weak) to = weak;
+    look[i * 16 + 4] = to; near[i * 16 + 5] = Math.max(y2, 0.5);
+  }
+  // How the surface bends around each cell: a small matrix that turns a step along it into a change of direction
+  for (const [c, i] of id) {
+    if (edge[i]) continue;
+    const X = [0, 0, 0, 0, 0, 0, 0, 0, 0], G = [0, 0, 0, 0, 0, 0, 0, 0, 0], n = near.subarray(i * 16, i * 16 + 4);
+    let seen = 0;
+    for (let k = -3; k <= 3; k++) for (let m = -3; m <= 3; m++) for (let h = -3; h <= 3; h++) {
+      const o = c + h + nx * (m + ny * k), j = id.get(o);
+      if (j === undefined || j === i || edge[j]) continue;
+      const e = near.subarray(j * 16, j * 16 + 4), dn = [e[0] - n[0], e[1] - n[1], e[2] - n[2]];
+      if (n[0] * e[0] + n[1] * e[1] + n[2] * e[2] < 0.5) continue;
+      const s = [h - e[0] * e[3] + n[0] * n[3], m - e[1] * e[3] + n[1] * n[3], k - e[2] * e[3] + n[2] * n[3]];
+      for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) { X[a * 3 + b] += s[a] * s[b]; G[a * 3 + b] += dn[a] * s[b]; }
+      seen++;
+    }
+    if (seen < 4) continue;
+    for (let a = 0; a < 3; a++) X[a * 4] += 0.15 * seen;             // keeps it solvable, and small when unsure
+    const [A, B, C, , E, F, , , I] = X, d = A * (E * I - F * F) - B * (B * I - F * C) + C * (B * F - E * C);
+    const V = [E * I - F * F, C * F - B * I, B * F - C * E, C * F - B * I, A * I - C * C, B * C - A * F, B * F - C * E, B * C - A * F, A * E - B * B].map(v => v / d);
+    const K = (a, b) => G[a * 3] * V[b] + G[a * 3 + 1] * V[3 + b] + G[a * 3 + 2] * V[6 + b];
+    near.set([K(0, 0), K(1, 1), K(2, 2), (K(0, 1) + K(1, 0)) / 2, (K(0, 2) + K(2, 0)) / 2, (K(1, 2) + K(2, 1)) / 2], i * 16 + 6);
+  }
+  for (const [c, i] of id) flags[c] = SKIN | i << 3;
+  return near;
+}
+/** Closest bit of the model to each listed cell: direction from it to the cell, and distance (in cells). */
+function nearest(pos, idx, origin, dx, [nx, ny, nz], id, size) {
+  const near = new Float32Array(id.size * size), d2 = new Float32Array(id.size).fill(1e9), edge = new Uint8Array(id.size), tri = new Int32Array(id.size);
+  const slot = new Int32Array(nx * ny * nz).fill(-1);
+  for (const [c, i] of id) slot[c] = i;
+  const g = (i, k) => (pos[i * 3 + k] - origin[k]) / dx, R = 1.9, top = [nx - 2, ny - 2, nz - 2];
+  for (let t = 0; t < idx.length; t += 3) {
+    const a = [g(idx[t], 0), g(idx[t], 1), g(idx[t], 2)], b = [g(idx[t + 1], 0), g(idx[t + 1], 1), g(idx[t + 1], 2)], c = [g(idx[t + 2], 0), g(idx[t + 2], 1), g(idx[t + 2], 2)];
+    const lo = [0, 1, 2].map(k => Math.max(1, Math.ceil(Math.min(a[k], b[k], c[k]) - R)));
+    const hi = [0, 1, 2].map(k => Math.min(top[k], Math.floor(Math.max(a[k], b[k], c[k]) + R)));
+    const ab = b.map((x, k) => x - a[k]), ac = c.map((x, k) => x - a[k]);
+    const m = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]], L = Math.hypot(...m);
+    if (!L) continue;
+    for (let z = lo[2]; z <= hi[2]; z++) for (let y = lo[1]; y <= hi[1]; y++) for (let x = lo[0]; x <= hi[0]; x++) {
+      const i = slot[x + nx * (y + ny * z)];
+      if (i < 0 || Math.abs((x - a[0]) * m[0] + (y - a[1]) * m[1] + (z - a[2]) * m[2]) > R * L) continue;
+      const q = closest(x, y, z, a, b, c), vx = x - q[0], vy = y - q[1], vz = z - q[2], d = vx * vx + vy * vy + vz * vz;
+      // Along a shared edge two triangles tie: the one facing the cell decides whether it's sharp
+      const l = Math.sqrt(d), turn = l > 0.2 && Math.abs(vx * m[0] + vy * m[1] + vz * m[2]) < 0.9 * l * L ? 1 : 0;
+      if (d > d2[i] + 1e-4 || (d > d2[i] - 1e-4 && turn >= edge[i])) continue;
+      d2[i] = d; edge[i] = turn; tri[i] = t / 3;
+      if (l > 1e-3) near.set([vx / l, vy / l, vz / l, l], i * size);
+      else near.set([m[0] / L, m[1] / L, m[2] / L, 1e-3], i * size);
+    }
+  }
+  return { near, edge, tri };
+}
+function closest(x, y, z, a, b, c) {      // nearest point of a triangle (Ericson)
+  const s = (p, q) => [p[0] - q[0], p[1] - q[1], p[2] - q[2]], o = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+  const at = (p, v, t) => [p[0] + v[0] * t, p[1] + v[1] * t, p[2] + v[2] * t], p = [x, y, z];
+  const ab = s(b, a), ac = s(c, a), ap = s(p, a), d1 = o(ab, ap), d2 = o(ac, ap);
+  if (d1 <= 0 && d2 <= 0) return a;
+  const bp = s(p, b), d3 = o(ab, bp), d4 = o(ac, bp);
+  if (d3 >= 0 && d4 <= d3) return b;
+  const vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) return at(a, ab, d1 / (d1 - d3));
+  const cp = s(p, c), d5 = o(ab, cp), d6 = o(ac, cp);
+  if (d6 >= 0 && d5 <= d6) return c;
+  const vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) return at(a, ac, d2 / (d2 - d6));
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) return at(b, s(c, b), (d4 - d3) / (d4 - d3 + d5 - d6));
+  const k = 1 / (va + vb + vc);
+  return at(at(a, ab, vb * k), ac, vc * k);
+}
+
 // ---------------------------------------------------------------- shaders
 
 const COMMON = `
 struct Params { nx: u32, ny: u32, nz: u32, n: u32,
   emitLo: vec2f, emitHi: vec2f, steps: f32, frame: u32, fill: f32, u0: f32,
-  count: u32, report: f32, pad0: u32, pad1: u32 };
+  count: u32, report: f32, nu: f32, pad1: u32 };
 `;
 const sum = (f) => DIRS.map((d, i) => f(i, d)).filter(Boolean).join(' + ').replace(/\+ -/g, '- ') || '0.0';
 const axis = (v, k) => sum((i, d) => d[k] ? `${d[k] < 0 ? '-' : ''}${v}${i}` : '');
@@ -154,7 +288,44 @@ const MOMENTS = `
   let u = vec3f(${[0, 1, 2].map(k => axis('f', k)).join(', ')}) / rho;`;
 const EQ = i => `${W(i)} * (r + rho * (3.0 * e${i} + 4.5 * e${i} * e${i} - uu))`;
 
-const STEP = COMMON + `
+const vec = d => `vec3f(${d.map(x => x + '.0').join(', ')})`;
+
+
+const WALLFN = `
+struct Skin { n: vec3f, y1: f32, to: u32, y2: f32, k1: vec2f, k2: vec4f, spin: vec4f };
+// Air next to the model. Cells are far thicker than the layer of air that clings to a surface, so letting it stick,
+// as bouncing air straight back does, grips it far too hard. There are two ways round that:
+//   grip (cars): bounce, then hand back whatever grip is more than a turbulent layer's friction (slide). No air is
+//     lost or gained, which matters around wheel arches, gaps and the road.
+//   not grip (planes): set the speed from the free air further out, scaled by the 1/7-power profile of a turbulent
+//     layer (hold). Follows thin, smooth wings better, but leaks a little air in tight corners.
+fn hold(u2: vec3f, s: Skin) -> vec3f {
+  let un = dot(u2, s.n);
+  let q = clamp(s.y1 / s.y2, 0.0, 1.0);
+  return (u2 - un * s.n) * pow(q, 0.142857) + un * q * s.n;
+}
+// Air following a curve needs a pressure drop towards the inside of the bend. Per cell of distance, in units of r.
+fn bend(u2: vec3f, s: Skin) -> f32 {
+  let t = u2 - dot(u2, s.n) * s.n;
+  let k = s.k1.x * t.x * t.x + s.k1.y * t.y * t.y + s.k2.x * t.z * t.z + 2.0 * (s.k2.y * t.x * t.y + s.k2.z * t.x * t.z + s.k2.w * t.y * t.z);
+  return 3.0 * clamp(k, -0.25 * dot(t, t), 0.25 * dot(t, t));
+}
+fn slide(us: vec3f, S: vec3f, s: Skin, rs: f32, nu: f32) -> vec3f {
+  if (s.y2 == 0.0) { return vec3f(0.0); }
+  let t = us - dot(us, s.n) * s.n;
+  let sp = max(length(t), 1e-7);
+  let y = max(s.y1, 0.3);
+  let drag = max(pow(sp / (8.3 * pow(y / nu, 0.142857)), 1.75), nu * sp / y);
+  return t / sp * clamp(dot(S, t / sp) - drag, -0.5 * rs * sp, 0.5 * rs * sp);
+}
+fn rub(u2: vec3f, s: Skin, nu: f32) -> vec3f {      // friction per unit area
+  let t = u2 - dot(u2, s.n) * s.n;
+  let sp = max(length(t), 1e-7);
+  return t / sp * max(pow(sp / (8.3 * pow(max(s.y2, 0.5) / nu, 0.142857)), 1.75), nu * sp / max(s.y2, 0.5));
+}`;
+
+const STEP = grip => COMMON + WALLFN + `
+@group(0) @binding(4) var<storage, read> skin: array<Skin>;
 @group(0) @binding(0) var<storage, read> A: array<f32>;
 @group(0) @binding(1) var<storage, read_write> B: array<f32>;
 @group(0) @binding(2) var<storage, read> flags: array<u32>;
@@ -164,8 +335,19 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= P.nx || g.y >= P.ny || g.z >= P.nz) { return; }
   let nx = i32(P.nx); let ny = i32(P.ny); let N = i32(P.n);
   let c = i32(g.x) + nx * (i32(g.y) + ny * i32(g.z));
-  let kind = flags[c];
+  let kind = flags[c] & 7u;
   if (kind == ${SOLID}u || kind == ${WIND}u) { return; }
+  if (kind == ${SIDE}u) {      // half-open tunnel walls: solid ones squeeze the air past the model, open ones let too much out
+    let q = clamp(vec3i(g), vec3i(1, 1, 1), vec3i(nx - 2, ny - 2, i32(P.nz) - 2));
+    let s = q.x + nx * (q.y + ny * q.z);
+    ${DIRS.map((_, i) => `let f${i} = A[${i} * N + s];`).join(' ')}
+    let ri = ${sum(i => `f${i}`)};
+    let v = vec3f(${[0, 1, 2].map(k => axis('f', k)).join(', ')}) / (1.0 + ri);
+    let u = mix(vec3f(P.u0, 0.0, 0.0), clamp(v, vec3f(0.0, -0.08, -0.08), vec3f(0.16, 0.08, 0.08)), 0.5);
+    let r = ri * 0.5; let rho = 1.0 + r; let uu = 1.5 * dot(u, u);
+    ${DIRS.map((d, i) => `{ let e = ${dot(d)}; B[${i} * N + c] = ${W(i)} * (r + rho * (3.0 * e + 4.5 * e * e - uu)); }`).join('\n    ')}
+    return;
+  }
   if (kind == ${OUTLET}u) {
     let s = c - 1;
     ${DIRS.map((_, i) => `let f${i} = A[${i} * N + s];`).join(' ')}
@@ -175,13 +357,44 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     ${DIRS.map((d, i) => `{ let e = ${dot(d)}; B[${i} * N + c] = ${W(i)} * (3.0 * e + 4.5 * e * e - uu); }`).join('\n    ')}
     return;
   }
+  var rim = false;
+  if (kind == ${SKIN}u) {
+    let sk = skin[flags[c] >> 3u];
+    let s = i32(sk.to);
+    rim = s == c;
+    if (!rim) {
+    ${DIRS.map((_, i) => `let f${i} = A[${i} * N + s];`).join(' ')}
+    ${MOMENTS}
+    let v = hold(u, sk);
+    let r1 = r - bend(u, sk) * max(sk.y2 - sk.y1, 0.0);
+    let h = 1.0 + r1;
+    let uu = 1.5 * dot(u, u); let vv = 1.5 * dot(v, v);
+    ${DIRS.map((d, i) => `{ let e = ${dot(d)}; let g = ${dot(d, 'v')}; B[${i} * N + c] = f${i} + ${W(i)} * (r1 - r + h * (3.0 * g + 4.5 * g * g - vv) - rho * (3.0 * e + 4.5 * e * e - uu)); }`).join('\n    ')}
+    return;
+    }
+  }
   // Pull each population from its upstream neighbour
   let f0 = A[c];
   ${DIRS.slice(1).map((d, k) => `var f${k + 1} = A[${k + 1} * N + c - (${off(d)})];`).join('\n  ')}
-  if (kind == ${SKIN}u) {      // bounce off the model
-    ${DIRS.slice(1).map((d, k) => `if (flags[c - (${off(d)})] == ${SOLID}u) { f${k + 1} = A[${OPP(k + 1)} * N + c]; }`).join('\n    ')}
+  if (rim) {      // bounce off the model
+    ${DIRS.slice(1).map((d, k) => `if ((flags[c - (${off(d)})] & 7u) == ${SOLID}u) { f${k + 1} = A[${OPP(k + 1)} * N + c]; }`).join('\n    ')}
+    ${grip ? `let sk = skin[flags[c] >> 3u];
+    var us: vec3f; var rs: f32; var S = vec3f(0.0);
+    { ${DIRS.map((_, i) => `let f${i} = A[${i} * N + c];`).join(' ')} ${MOMENTS} us = u; rs = rho; 
+    ${DIRS.slice(1).map((d, k) => `if (dot(sk.n, ${vec(d)}) > 0.02 && (flags[c - (${off(d)})] & 7u) == ${SOLID}u) { S -= 2.0 * (f${OPP(k + 1)} - ${W(k + 1)} * r) * ${vec(d)}; }`).join('\n    ')} }
+    let give = slide(us, S, sk, rs, P.nu);
+    ${DIRS.slice(1).map((d, k) => `f${k + 1} += ${3 * W(k + 1)} * (${dot(d, 'give')});`).join(' ')}
+    if (dot(sk.spin, sk.spin) > 0.0) {      // a turning wheel throws it back with some of its own speed
+      var v = sk.spin.xyz; var a = vec3f(0.0);
+      ${DIRS.slice(1).map((d, k) => `if ((flags[c - (${off(d)})] & 7u) == ${SOLID}u) { a += ${W(k + 1)} * ${vec(d)}; }`).join('\n      ')}
+      v -= a * dot(v, a) / max(dot(a, a), 1e-9);      // along the steps of the grid, never into or out of them
+      ${DIRS.slice(1).map((d, k) => `if ((flags[c - (${off(d)})] & 7u) == ${SOLID}u) { f${k + 1} += ${6 * W(k + 1)} * (${dot(d, 'v')}); }`).join('\n      ')}
+    }` : ''}
   }
-  ${MOMENTS}
+  let r = clamp(${sum(i => `f${i}`)}, -0.05, 0.05);
+  let rho = 1.0 + r;
+  let free = vec3f(${[0, 1, 2].map(k => axis('f', k)).join(', ')}) / rho;
+  let u = free * min(1.0, 0.2 / max(length(free), 1e-9));      // a lone spiking cell mustn't spread
   let uu = 1.5 * dot(u, u);
   ${DIRS.map((d, i) => `let e${i} = ${dot(d)}; let q${i} = ${EQ(i)}; let n${i} = f${i} - q${i};`).join('\n  ')}
   // Non-equilibrium stress, which also drives the turbulence model
@@ -206,7 +419,8 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   }).join('\n  ')}
 }`;
 
-const FIELD = COMMON + `
+const FIELD = grip => COMMON + WALLFN + `
+@group(0) @binding(5) var<storage, read> skin: array<Skin>;
 @group(0) @binding(0) var<storage, read> A: array<f32>;
 @group(0) @binding(1) var<storage, read_write> V: array<vec4f>;
 @group(0) @binding(2) var<storage, read> flags: array<u32>;
@@ -217,14 +431,20 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= P.nx || g.y >= P.ny || g.z >= P.nz) { return; }
   let nx = i32(P.nx); let ny = i32(P.ny); let N = i32(P.n);
   let c = i32(g.x) + nx * (i32(g.y) + ny * i32(g.z));
-  let kind = flags[c];
+  let kind = flags[c] & 7u;
   if (kind == ${SOLID}u) { V[c] = vec4f(0.0); return; }
   ${DIRS.map((_, i) => `let f${i} = A[${i} * N + c];`).join(' ')}
   ${MOMENTS}
   V[c] = vec4f(u, r);
-  if (kind == ${SKIN}u) {      // push of the air on the model, by momentum exchange
-    var F = vec3f(0.0);
-    ${DIRS.slice(1).map((d, k) => `if (flags[c + (${off(d)})] == ${SOLID}u) { F += 2.0 * f${k + 1} * vec3f(${d.map(x => x + '.0')}); }`).join('\n    ')}
+  if (kind == ${SKIN}u) {      // push of the air on the model: pressure, then friction
+    let sk = skin[flags[c] >> 3u]; let s = i32(sk.to);
+    var a = vec3f(0.0);
+    ${DIRS.slice(1).map((d, k) => `if ((flags[c + (${off(d)})] & 7u) == ${SOLID}u) { a += ${6 * W(k + 1)} * ${vec(d)}; }`).join('\n    ')}
+    var u2 = vec3f(0.0); var rw = r;
+    if (s != c) { ${DIRS.map((_, i) => `let f${i} = A[${i} * N + s];`).join(' ')} ${MOMENTS} u2 = u; rw -= bend(u, sk) * sk.y1; }
+    ${grip ? 'if (sk.y2 == 1.0) { u2 = u; rw -= bend(u, sk) * sk.y1; }' : ''}
+    let P1 = rw / 3.0 * a; let T = rub(u2, sk, P.nu) * length(a);
+    let F = P1 + T;
     atomicAdd(&force[0], i32(F.x * 1e6)); atomicAdd(&force[1], i32(F.y * 1e6)); atomicAdd(&force[2], i32(F.z * 1e6));
   }
 }`;
@@ -318,6 +538,22 @@ struct M { @builtin(position) p: vec4f, @location(0) w: vec3f };
   let l = 0.42 + 0.4 * max(0.0, dot(n, normalize(vec3f(-3.0, -4.0, 6.0)))) + 0.18 * max(0.0, n.z);
   return vec4f(C.base.rgb * l, 1.0);
 }
+struct R { @builtin(position) p: vec4f, @location(0) w: vec3f, @location(1) q: vec3f, @location(2) k: vec2f };
+@vertex fn wheelV(@location(0) p: vec3f, @location(1) c: vec3f, @location(2) k: vec4f) -> R {
+  let a = -C.bg.w / k.z; let x = vec3f(k.xy, 0.0); let d = p - c;      // turned about its axle, as far as the road has moved
+  let w = c + d * cos(a) + cross(x, d) * sin(a) + x * dot(x, d) * (1.0 - cos(a));
+  let fwd = vec3f(k.y, -k.x, 0.0);
+  return R(C.vp * vec4f(w, 1.0), w, vec3f(dot(d, fwd), d.z, 0.0) / k.z, k.zw);
+}
+@fragment fn wheelF(m: R) -> @location(0) vec4f {
+  var n = normalize(cross(dpdx(m.w), dpdy(m.w)));
+  if (dot(n, C.eye.xyz - m.w) < 0.0) { n = -n; }
+  let l = 0.42 + 0.4 * max(0.0, dot(n, normalize(vec3f(-3.0, -4.0, 6.0)))) + 0.18 * max(0.0, n.z);
+  let r = length(m.q.xy); let s = abs(fract(atan2(m.q.y, m.q.x) / 6.2831853 * 5.0) - 0.5);      // five spokes
+  var tone = 0.38;
+  if (m.k.y < 0.5) { tone = 1.0; } else if (r < 0.7 && (r > 0.62 || r < 0.16 || s * r < 0.09)) { tone = 0.95; } else if (r < 0.7) { tone = 0.2; }
+  return vec4f(C.base.rgb * l * tone, 1.0);
+}
 @fragment fn roadF(m: M) -> @location(0) vec4f {
   let s = C.base.w; let q = m.w.xy / s; let d = abs(fract(q - 0.5) - 0.5) / fwidth(q);
   let line = 1.0 - min(min(d.x, d.y), 1.0);
@@ -366,7 +602,7 @@ export class Live {
    * avg holds rough [drag, lift] coefficients. They match for blocky shapes but read up to
    * twice too high on smooth ones, so the app doesn't show them.
    */
-  static async create(canvas, scene, { budget = 4e6, count = 40000, onLost } = {}) {
+  static async create(canvas, scene, { budget = 4e6, count = 40000, speed = 26.8, nu = 1.48e-5, grip = true, onLost } = {}) {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('Play needs a graphics card and an up-to-date Edge or Chrome.');
     const L = adapter.limits;
@@ -375,7 +611,7 @@ export class Live {
     const device = await adapter.requestDevice({ requiredLimits: {
       maxStorageBufferBindingSize: most, maxBufferSize: L.maxBufferSize } });
     const s = new Live();
-    Object.assign(s, { device, canvas, scene, dead: false, running: false, time: 0, frame: 0, perFrame: 6, busy: 0, count, skipped: 0 });
+    Object.assign(s, { device, canvas, scene, dead: false, running: false, time: 0, frame: 0, perFrame: 6, busy: 0, count, skipped: 0, speed, nu, grip });
     device.lost.then(i => { if (!s.dead) { s.dead = true; onLost?.(i.message); } });
     try {
       device.pushErrorScope('out-of-memory');
@@ -393,9 +629,10 @@ export class Live {
     this.lay = lay;
     const [nx, ny, nz] = lay.dims, n = nx * ny * nz;
     const solid = (scene.sealed === false ? voxelizeOpen : voxelize)(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims);
-    const flags = flagCells(solid, lay.dims);
+    const flags = flagCells(solid, lay.dims, scene.ground);
     const seen = new Uint8Array(ny * nz);
     for (let c = 0; c < n; c++) if (flags[c] === SOLID) seen[Math.floor(c / nx)] = 1;
+    const near = surface(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims, flags, this.grip, scene.wheels, scene.owner);
     this.frontal = seen.reduce((a, b) => a + b, 0);
     if (!this.frontal) throw new Error('This model is too thin for the live view.');
 
@@ -405,6 +642,8 @@ export class Live {
     this.f = [buf(n * 76, S | C), buf(n * 76, S | C)];
     const flagB = buf(n * 4, S | C), vel = buf(n * 16, S);
     fill(flagB, flags);
+    const skin = buf(Math.max(16, near.byteLength), S | C);
+    fill(skin, near);
     // Start with the wind already blowing everywhere. Boundary cells are never
     // rewritten, so they keep feeding in clean wind from both buffers.
     const uu = 1.5 * U0 * U0, row = new Float32Array(n);
@@ -431,12 +670,12 @@ export class Live {
       const module = d.createShaderModule({ code });
       return d.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } });
     };
-    [this.step, this.field, this.move] = await Promise.all([STEP, FIELD, MOVE].map(compute));
+    [this.step, this.field, this.move] = await Promise.all([STEP(this.grip), FIELD(this.grip), MOVE].map(compute));
     const bind = (p, list) => d.createBindGroup({ layout: p.getBindGroupLayout(0),
       entries: list.map((x, i) => ({ binding: i, resource: { buffer: x } })) });
     const [A, B] = this.f;
-    this.stepG = [bind(this.step, [A, B, flagB, this.params]), bind(this.step, [B, A, flagB, this.params])];
-    this.fieldG = [A, B].map(x => bind(this.field, [x, vel, flagB, this.params, this.force]));
+    this.stepG = [bind(this.step, [A, B, flagB, this.params, skin]), bind(this.step, [B, A, flagB, this.params, skin])];
+    this.fieldG = [A, B].map(x => bind(this.field, [x, vel, flagB, this.params, this.force, skin]));
     this.moveG = bind(this.move, [this.parts, vel, flagB, this.params, this.score]);
     this.side = 0;
     await this.buildDrawing();
@@ -461,11 +700,23 @@ export class Live {
     this.format = navigator.gpu.getPreferredCanvasFormat();
     this.ctx.configure({ device: d, format: this.format, alphaMode: 'opaque' });
     const V = GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST;
-    const flat = new Float32Array(scene.idx.length * 3);
-    for (let i = 0; i < scene.idx.length; i++) for (let k = 0; k < 3; k++) flat[i * 3 + k] = scene.pos[scene.idx[i] * 3 + k];
-    this.mesh = d.createBuffer({ size: flat.byteLength, usage: V });
-    this.meshN = scene.idx.length;
-    d.queue.writeBuffer(this.mesh, 0, flat);
+    const flat = [], turning = [];           // wheels are drawn on their own, so they can spin
+    for (let t = 0; t < scene.idx.length; t += 3) {
+      const o = scene.owner ? scene.owner[t / 3] : -1, w = scene.wheels?.[o];
+      for (let i = t; i < t + 3; i++) {
+        const q = scene.idx[i] * 3;
+        if (!w) flat.push(scene.pos[q], scene.pos[q + 1], scene.pos[q + 2]);
+        else turning.push(scene.pos[q], scene.pos[q + 1], scene.pos[q + 2], ...w.c, w.axis[0], w.axis[1], w.r, scene.own ? 0 : 1);
+      }
+    }
+    this.wheelN = turning.length / 10;
+    if (this.wheelN) {
+      this.wheelMesh = d.createBuffer({ size: turning.length * 4, usage: V });
+      d.queue.writeBuffer(this.wheelMesh, 0, new Float32Array(turning));
+    }
+    this.mesh = d.createBuffer({ size: Math.max(36, flat.length * 4), usage: V });
+    this.meshN = flat.length / 3;
+    d.queue.writeBuffer(this.mesh, 0, new Float32Array(flat));
     const big = Math.max(...[0, 1, 2].map(k => scene.box.max[k] - scene.box.min[k])), r = big * 8, z = -big * 0.002;
     this.road = d.createBuffer({ size: 72, usage: V });
     d.queue.writeBuffer(this.road, 0, new Float32Array([-r, -r, z, r, -r, z, r, r, z, -r, -r, z, r, r, z, -r, r, z]));
@@ -483,7 +734,9 @@ export class Live {
       depthStencil: { format: 'depth24plus', depthWriteEnabled: write, depthCompare: 'less' } });
     const vb = [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }];
     const over = { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } };
-    [this.meshP, this.roadP, this.dustP] = await Promise.all([
+    const wb = [{ arrayStride: 40, attributes: [0, 12, 24].map((offset, k) => ({ shaderLocation: k, offset, format: k < 2 ? 'float32x3' : 'float32x4' })) }];
+    [this.wheelP, this.meshP, this.roadP, this.dustP] = await Promise.all([
+      make('wheelV', 'wheelF', wb, undefined, true),
       make('meshV', 'meshF', vb, undefined, true), make('meshV', 'roadF', vb, undefined, true),
       make('dustV', 'dustF', [], over, false)]);
     this.drawG = d.createBindGroup({ layout, entries: [
@@ -504,6 +757,7 @@ export class Live {
     u.set([nx, ny, nz, nx * ny * nz]);
     f.set(this.emit, 4);
     f[8] = steps; u[9] = ++this.frame; f[10] = this.flight; f[11] = U0; u[12] = this.count; f[13] = this.report;
+    f[14] = this.nu * U0 / (this.speed * this.lay.dx);        // real air's viscosity, in cells and steps
     d.queue.writeBuffer(this.params, 0, p);
     d.queue.writeBuffer(this.force, 0, new Int32Array(4));
     const wg = [Math.ceil(nx / 8), Math.ceil(ny / 8), Math.ceil(nz / 4)];
@@ -583,7 +837,7 @@ export class Live {
     u.set([camera.position.x, camera.position.y, camera.position.z, 1], 20);
     u.set([w / 2, h / 2, 1.15 * dpr, 0.7 * (this.calm ?? 0.3)], 24);
     u.set([...theme.model, this.gridSize], 28);
-    u.set([...theme.bg, 1], 32);
+    u.set([...theme.bg, this.time * U0 * this.lay.dx], 32);      // last one: how far the road has moved
     d.queue.writeBuffer(this.cam, 0, u);
     const r = enc.beginRenderPass({
       colorAttachments: [{ view: this.color.createView(), resolveTarget: this.ctx.getCurrentTexture().createView(),
@@ -592,6 +846,7 @@ export class Live {
     r.setBindGroup(0, this.drawG);
     if (this.scene.ground && camera.position.z > 0) { r.setPipeline(this.roadP); r.setVertexBuffer(0, this.road); r.draw(6); }
     r.setPipeline(this.meshP); r.setVertexBuffer(0, this.mesh); r.draw(this.meshN);
+    if (this.wheelN) { r.setPipeline(this.wheelP); r.setVertexBuffer(0, this.wheelMesh); r.draw(this.wheelN); }
     r.setPipeline(this.dustP); r.draw(6, this.count);
     r.end();
   }

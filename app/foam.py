@@ -74,6 +74,33 @@ def place(v, f, scale, rot, ground, clearance):
     return q
 
 
+def wheel_mesh(w):
+    """Closed mesh of one wheel. Same outline as wheelMesh in wheels.js."""
+    prof, n = [(0, -0.5), (0.9, -0.5), (1, -0.36), (1, 0.36), (0.9, 0.5), (0, 0.5)], 64
+    t = np.arange(n) / n * 2 * np.pi
+    c, (ax, ay, _), r = np.asarray(w["c"], float), w["axis"], w["r"]
+    v = np.concatenate([c + np.stack([ay * q * r * np.cos(t) + ax * h * w["w"],
+                                      -ax * q * r * np.cos(t) + ay * h * w["w"], q * r * np.sin(t)], 1) for q, h in prof])
+    a, b = np.arange(n), (np.arange(n) + 1) % n
+    f = []
+    for j in range(len(prof) - 1):
+        A, B, D, E = a + j * n, b + j * n, a + (j + 1) * n, b + (j + 1) * n
+        if j > 0:
+            f.append(np.stack([A, D, B], 1))
+        if j < len(prof) - 2:
+            f.append(np.stack([B, D, E], 1))
+    return geo.index_mesh(v[np.concatenate(f)], r * 1e-5)      # joins up the points at the hub
+
+
+def wheel_faces(v, f, w):
+    """Faces of the model that lie wholly inside this wheel's cylinder."""
+    d = v - np.asarray(w["c"], float)
+    a = np.asarray(w["axis"], float)
+    along = d @ a
+    inside = (np.abs(along) < 0.55 * w["w"]) & (np.linalg.norm(d - along[:, None] * a, axis=1) < 1.04 * w["r"])
+    return inside[f].all(1)
+
+
 def plan(v, f, quality, ground, half=False):
     """Tunnel size and cell sizes for this model. half: only the y > 0 side is simulated."""
     lo, hi = v.min(0), v.max(0)
@@ -119,10 +146,14 @@ def is_symmetric(v, f):
     return bool(np.quantile(d, 0.995) < 0.002 * big and d.max() < 0.008 * big)
 
 
-def write_case(case: Path, v, f, p, speed, ground, moving, iters, cores, rho=RHO):
+def write_case(case: Path, v, f, p, speed, ground, moving, iters, cores, rho=RHO, wheels=(), part=None):
+    """part: which wheel each face belongs to, or -1 for the body."""
     for d in ("constant/triSurface", "system", "0.orig"):
         (case / d).mkdir(parents=True, exist_ok=True)
-    geo.write_stl(case / "constant/triSurface/body.stl", v, f, "body")
+    part = np.full(len(f), -1) if part is None else part
+    names = ["body"] + [f"wheel{k}" for k in range(len(wheels))]
+    for k, name in enumerate(names):
+        geo.write_stl(case / f"constant/triSurface/{name}.stl", v, f[part == k - 1], name)
 
     def w(rel, cls, text):
         (case / rel).write_text(_head(cls, Path(rel).name) + text, encoding="ascii", newline="\n")
@@ -152,7 +183,7 @@ boundary (
     w("system/snappyHexMeshDict", "dictionary", f"""
 castellatedMesh true; snap true; addLayers true;
 geometry {{
-  body.stl {{ type triSurfaceMesh; name body; }}
+  {" ".join(f"{n}.stl {{ type triSurfaceMesh; name {n}; }}" for n in names)}
   near {{ type searchableBox; {refine(0.3, 2.5)} }}
   wake {{ type searchableBox; {refine(1.0, 7.0)} }}
 }}
@@ -160,8 +191,8 @@ castellatedMeshControls {{
   maxLocalCells 4000000; maxGlobalCells 12000000; minRefinementCells {iters};
   maxLoadUnbalance 0.1; nCellsBetweenLevels 3; resolveFeatureAngle 18;
   allowFreeStandingZoneFaces true;
-  features ( {{ file "body.eMesh"; level {n}; }} );
-  refinementSurfaces {{ body {{ level ({n} {n + 2}); patchInfo {{ type wall; }} }} }}
+  features ( {" ".join(f'{{ file "{m}.eMesh"; level {n}; }}' for m in names)} );
+  refinementSurfaces {{ {" ".join(f"{m} {{ level ({n} {n + 2}); patchInfo {{ type wall; }} }}" for m in names)} }}
   refinementRegions {{
     near {{ mode inside; levels ((1e15 {max(1, n - 2)})); }}
     wake {{ mode inside; levels ((1e15 {max(1, n - 3)})); }}
@@ -171,7 +202,7 @@ castellatedMeshControls {{
 snapControls {{ nSmoothPatch 3; tolerance 2.0; nSolveIter 50; nRelaxIter 5;
   nFeatureSnapIter 10; implicitFeatureSnap false; explicitFeatureSnap true; multiRegionFeatureSnap false; }}
 addLayersControls {{
-  relativeSizes true; layers {{ body {{ nSurfaceLayers 3; }} }}
+  relativeSizes true; layers {{ "(body|wheel.*)" {{ nSurfaceLayers 3; }} }}
   expansionRatio 1.25; finalLayerThickness 0.45; minThickness 0.08;
   nGrow 0; featureAngle 160; slipFeatureAngle 30; nRelaxIter 3;
   nSmoothSurfaceNormals 1; nSmoothNormals 3; nSmoothThickness 10;
@@ -186,10 +217,10 @@ meshQualityControls {{
 }}
 mergeTolerance 1e-6;
 """)
-    w("system/surfaceFeatureExtractDict", "dictionary", """
-body.stl { extractionMethod extractFromSurface; includedAngle 145;
-  extractFromSurfaceCoeffs { includedAngle 145; } writeObj no; }
-""")
+    w("system/surfaceFeatureExtractDict", "dictionary", "".join(f"""
+{m}.stl {{ extractionMethod extractFromSurface; includedAngle 145;
+  extractFromSurfaceCoeffs {{ includedAngle 145; }} writeObj no; }}
+""" for m in names))
     w("system/decomposeParDict", "dictionary",
       f"numberOfSubdomains {cores}; method hierarchical;\n"
       f"coeffs {{ n ({max(1, cores // 2)} 1 {2 if cores > 1 else 1}); order xyz; }}\n")
@@ -209,13 +240,13 @@ application simpleFoam; startFrom latestTime; startTime 0; stopAt endTime; endTi
 deltaT 1; writeControl timeStep; writeInterval 100000; purgeWrite 1; writeFormat binary;
 writePrecision 8; timeFormat general; timePrecision 6; runTimeModifiable false;
 functions {{
-  forces {{ type forces; libs (forces); patches (body); rho rhoInf; rhoInf {rho};
+  forces {{ type forces; libs (forces); patches (body "wheel.*"); rho rhoInf; rhoInf {rho};
     CofR (0 0 0); writeControl timeStep; writeInterval 1; log false; }}
   stopper {{ type abort; libs (utilityFunctionObjects); file "<case>/STOP"; action writeNow; }}
   yPlus {{ type yPlus; libs (fieldFunctionObjects); writeFields false; writeControl onEnd; }}
   skin {{ type surfaces; libs (sampling); writeControl onEnd; fields (p); interpolationScheme cellPoint;
     {vtk}
-    surfaces {{ body {{ type patch; patches (body); interpolate true; triangulate false; }} }} }}
+    surfaces {{ body {{ type patch; patches (body "wheel.*"); interpolate true; triangulate false; }} }} }}
   slices {{ type surfaces; libs (sampling); writeControl onEnd; fields (p U); interpolationScheme cellPoint;
     {vtk}
     surfaces {{
@@ -264,18 +295,21 @@ relaxationFactors { equations { U 0.85; k 0.7; omega 0.7; } }
     floor_u = (f"type fixedValue; value uniform {U};" if moving else "type noSlip;") if ground else "type slip;"
     floor = lambda wall: wall if ground else "type slip;"
 
-    def field(name, cls, dims, val, inlet, outlet, gnd, sides, body):
+    def field(name, cls, dims, val, inlet, outlet, gnd, sides, body, wheel=None):
         w(f"0.orig/{name}", cls, f"""dimensions {dims}; internalField uniform {val};
 boundaryField {{
 {inc}  inlet {{ {inlet} }} outlet {{ {outlet} }} ground {{ {gnd} }}
   sides {{ {sides} }} body {{ {body} }}
+  {" ".join(f"wheel{k} {{ {wheel(q) if wheel else body} }}" for k, q in enumerate(wheels))}
 }}
 """)
 
     fix = lambda val: f"type fixedValue; value uniform {val};"
     out = lambda val: f"type inletOutlet; inletValue uniform {val}; value uniform {val};"
     field("U", "volVectorField", "[0 1 -1 0 0 0 0]", U, fix(U), out("(0 0 0)"),
-          floor_u, "type slip;", "type noSlip;")
+          floor_u, "type slip;", "type noSlip;",      # wheels roll with the road
+          lambda q: f"type rotatingWallVelocity; origin {_vec(q['c'])}; axis {_vec(q['axis'])}; "
+                    f"omega {-speed / q['r'] if moving else 0:.9g}; value uniform (0 0 0);")
     field("p", "volScalarField", "[0 2 -2 0 0 0 0]", 0, "type zeroGradient;", fix(0),
           floor("type zeroGradient;"), "type slip;", "type zeroGradient;")
     kw = f"type kqRWallFunction; value uniform {k};"
@@ -512,14 +546,35 @@ class Run:
         shutil.rmtree(self.case, ignore_errors=True)
         v = place(self.v, self.f, P["scale"], P["rotation"], ground, float(P.get("clearance", 0)))
         q = P.get("quality", "standard")
-        half = is_symmetric(v, self.f)
-        p = plan(v, self.f, q, ground, half)
-        if ground and float(P.get("clearance", 0)) < p["ds"] * 0.5:
+        f = self.f
+        wheels, part, own = [dict(w) for w in P.get("wheels") or []], np.full(len(f), -1), bool(P.get("wheels_own"))
+        half = is_symmetric(v, f) and float(P.get("yaw") or 0) == 0
+        if own:
+            for k, w in enumerate(wheels):
+                part[wheel_faces(v, f, w)] = k
+        else:
+            for k, w in enumerate(wheels):
+                a, b = wheel_mesh(w)
+                f = np.concatenate([f, b + len(v)])
+                v = np.concatenate([v, a])
+                part = np.concatenate([part, np.full(len(b), k)])
+        keep = [k for k in range(len(wheels)) if (part == k).any()]
+        if half:                 # the other side's wheels are mirror images
+            keep = [k for k in keep if wheels[k]["c"][1] > 0]
+        p = plan(v, f, q, ground, half)
+        if ground and v[:, 2].min() < p["ds"] * 0.5:
             v[:, 2] -= p["ds"] * 0.3      # press contact patches into the floor
-            p = plan(v, self.f, q, ground, half)
+            for w in wheels:
+                w["c"] = [*w["c"][:2], w["c"][2] - p["ds"] * 0.3]
+            p = plan(v, f, q, ground, half)
+        # Wheels that aren't kept have no patch of their own, so number the rest in order
+        order = {k: i for i, k in enumerate(keep)}
+        there = np.isin(part, [-1, *keep])
+        case_f, part = f[there], np.array([order.get(k, -1) for k in part[there].tolist()])
+        wheels = [wheels[k] for k in keep]
         iters = QUALITY[q]["iters"]
-        write_case(self.case, v, self.f, p, speed, ground, bool(P.get("moving_ground", True)),
-                   iters, self.cores, rho)
+        write_case(self.case, v, case_f, p, speed, ground, bool(P.get("moving_ground", True)),
+                   iters, self.cores, rho, wheels, part)
 
         self.stage, self.progress = "Building the air mesh", 0.05
         self._sh("blockMesh")
