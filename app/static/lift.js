@@ -45,7 +45,7 @@ export function slice(tris, y) {
     const slope = (mid[i + 1][1] - mid[i][1]) / (mid[i + 1][0] - mid[i][0]), th = Math.PI * (i + 0.5) / N;
     zero += Math.max(-1, Math.min(1, slope)) * (1 - Math.cos(th)) / N;
   }
-  return { chord, thick: thick * chord, lean: tilt + zero, at: [nose[0] + 0.25 * chord * co, nose[1] + 0.25 * chord * si] };
+  return { chord, thick: thick * chord, lean: tilt + zero, nose, tail: [nose[0] + chord * co, nose[1] + chord * si], at: [nose[0] + 0.25 * chord * co, nose[1] + 0.25 * chord * si] };
 }
 
 /** The slices of a part, one per row of cells across, or null if the part isn't a wing thinner than about a cell. */
@@ -70,9 +70,10 @@ export function wingRows(tris, lay) {
 }
 
 /** Which cells each slice pushes on. blocked(c): cells that aren't air. Leaves out wings too buried in the model to work this way.
- *  Gives rows of [first cell, how many, chord x width, lean] and cells of [cell, share], and the parts that were done. */
+ *  Gives rows of [first cell, how many, chord x width, lean] and cells of [cell, share], and the parts that were done.
+ *  plates: where each slice's surface is, in cells, for particles to go round: [which wing, row, nose x z, tail x z, half its thickness]. */
 export function wingPush(parts, lay, blocked) {
-  const [nx, ny, nz] = lay.dims, rows = [], cells = [], done = [], used = new Set();
+  const [nx, ny, nz] = lay.dims, rows = [], cells = [], done = [], plates = [], used = new Set();
   parts.forEach((list, k) => {
     if (!list) return;
     const mine = []; let free = 0, whole = 0;
@@ -94,18 +95,26 @@ export function wingPush(parts, lay, blocked) {
       rows.push([cells.length, m.near.length, m.area, m.lean, k]);
       for (const q of m.near) { cells.push(q); used.add(q[0]); }
     }
+    for (const { j, s } of list) {
+      const at = p => [(p[0] - lay.origin[0]) / lay.dx, (p[1] - lay.origin[2]) / lay.dx];
+      plates.push([done.length, j, ...at(s.nose), ...at(s.tail), s.thick / 2 / lay.dx]);
+    }
     done.push(k);
   });
-  return { rows, cells, done };
+  return { rows, cells, done, plates };
 }
 
 /** For the graphics card. */
-export function packWings({ rows, cells }) {
+export function packWings({ rows, cells, done = [], plates = [] }, ny) {
   const R = new ArrayBuffer(Math.max(1, rows.length) * 32), ru = new Uint32Array(R), rf = new Float32Array(R);
   rows.forEach(([from, n, area, lean], i) => { ru.set([from, n], i * 8); rf.set([area, lean], i * 8 + 2); });
   const C = new ArrayBuffer(Math.max(1, cells.length) * 8), cu = new Uint32Array(C), cf = new Float32Array(C);
   cells.forEach(([c, w], i) => { cu[i * 2] = c; cf[i * 2 + 1] = w; });
-  return { rows: R, cells: C, count: rows.length, part: rows.map(r => r[4]) };
+  // How many wings, then two entries for each wing and row: nose and tail, then half thickness and 1 if there's any wing there
+  const S = new Float32Array(Math.max(16, 4 + 8 * done.length * ny));
+  S[0] = done.length;
+  for (const [k, j, x0, z0, x1, z1, half] of plates) S.set([x0, z0, x1, z1, half, 1], 4 + 8 * (k * ny + j));
+  return { rows: R, cells: C, plates: S, count: rows.length, part: rows.map(r => r[4]) };
 }
 
 /** Lift of a wing slice against the angle from its zero-lift line: a real wing's slope, then stall. Mirrored in the shader. */

@@ -197,7 +197,14 @@ export function surface(pos, idx, origin, dx, [nx, ny, nz], flags, grip, wheels,
   for (const [c, i] of id) {
     const x = c % nx, y = Math.floor(c / nx) % ny, z = Math.floor(c / (nx * ny)), n = near.subarray(i * 16, i * 16 + 3);
     if (edge[i]) { look[i * 16 + 4] = c; near[i * 16 + 5] = 0; continue; }     // air can't cling round a sharp edge
-    if (grip) { look[i * 16 + 4] = c; near[i * 16 + 5] = 1; continue; }
+    if (grip) {      // underneath, and with something close by, no air may be lost
+      let open = n[2] > -0.2;
+      for (let h = 1.5; open && h <= 6; h += 0.5) {
+        const Z = Math.round(z + n[2] * h);
+        open = Z >= 1 && flags[Math.round(x + n[0] * h) + nx * (Math.round(y + n[1] * h) + ny * Z)] !== SOLID;
+      }
+      if (!open) { look[i * 16 + 4] = c; near[i * 16 + 5] = 1; continue; }
+    }
     let to = c, y2 = 0, weak = 0;
     for (let h = 1; h <= 3; h += 0.25) {
       const X = Math.round(x + n[0] * h), Y = Math.round(y + n[1] * h), Z = Math.round(z + n[2] * h);
@@ -334,8 +341,8 @@ struct Skin { n: vec3f, y1: f32, to: u32, y2: f32, k1: vec2f, k2: vec4f, spin: v
 // as bouncing air straight back does, grips it far too hard. There are two ways round that:
 //   grip (cars): bounce, then hand back whatever grip is more than a turbulent layer's friction (slide). No air is
 //     lost or gained, which matters around wheel arches, gaps and the road.
-//   not grip (planes): set the speed from the free air further out, scaled by the 1/7-power profile of a turbulent
-//     layer (hold). Follows thin, smooth wings better, but leaks a little air in tight corners.
+//   not grip (planes, and the open outside of cars): set the speed from the free air further out, scaled by the 1/7-power profile of a turbulent
+//     layer (hold). Air follows roofs and thin, smooth wings far better, but it leaks a little in tight corners.
 fn hold(u2: vec3f, s: Skin) -> vec3f {
   let un = dot(u2, s.n);
   let q = clamp(s.y1 / s.y2, 0.0, 1.0);
@@ -523,7 +530,7 @@ fn main(@builtin(global_invocation_id) g: vec3u) {${VISIT}
     ${DIRS.slice(1).map((d, k) => `if ((flags[c + (${off(d)})] & 7u) == ${SOLID}u) { a += ${6 * W(k + 1)} * ${vec(d)}; }`).join('\n    ')}
     var u2 = vec3f(0.0); var rw = r;
     if (s != c) { ${DIRS.map((_, i) => `let f${i} = rd(${i} * N + s);`).join(' ')} ${MOMENTS} u2 = u; rw -= bend(u, sk) * sk.y1; }
-    ${grip ? 'if (sk.y2 == 1.0) { u2 = u; rw -= bend(u, sk) * sk.y1; }' : ''}
+    ${grip ? 'if (s == c && sk.y2 == 1.0) { u2 = u; rw -= bend(u, sk) * sk.y1; }' : ''}
     let P1 = rw / 3.0 * a; let T = rub(u2, sk, P.nu) * length(a);
     let F = P1 + T;
     atomicAdd(&force[0], i32(F.x * 1e6)); atomicAdd(&force[1], i32(F.y * 1e6)); atomicAdd(&force[2], i32(F.z * 1e6));
@@ -573,6 +580,23 @@ struct Particle { pos: vec4f, vel: vec4f, home: vec4f };
 @group(0) @binding(2) var<storage, read> flags: array<u32>;
 @group(0) @binding(3) var<uniform> P: Params;
 @group(0) @binding(4) var<storage, read_write> score: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read> plates: array<vec4f>;      // see packWings
+// Thin wings aren't walls in the air's cells, so particles are led round the wing's real surface here
+fn dodge(a: vec3f, b: vec3f) -> vec3f {
+  var q = b; let ny = i32(P.ny); let row = clamp(i32(round(b.y)), 0, ny - 1);
+  for (var k = 0; k < i32(plates[0].x); k++) {
+    let at = 1 + 2 * (k * ny + row); let e = plates[at]; let f = plates[at + 1];
+    if (f.y == 0.0) { continue; }
+    let L = max(distance(e.xy, e.zw), 1e-3); let on = (e.zw - e.xy) / L; let up = vec2f(-on.y, on.x);
+    let t0 = dot(a.xz - e.xy, on); let h0 = dot(a.xz - e.xy, up); let t1 = dot(q.xz - e.xy, on); let h1 = dot(q.xz - e.xy, up);
+    let bulge = 2.0 * clamp(t1 / L, 0.0, 1.0) - 1.0; let far = (f.x + 0.15) * sqrt(max(1.0 - bulge * bulge, 0.0));
+    let cross = t0 + (t1 - t0) * h0 / select(h0 - h1, 1.0, h0 == h1);
+    if ((h0 * h1 < 0.0 && cross > 0.0 && cross < L) || (t1 > 0.0 && t1 < L && abs(h1) < far)) {
+      let to = e.xy + on * t1 + up * select(-far, far, h0 >= 0.0); q = vec3f(to.x, q.y, to.y);
+    }
+  }
+  return q;
+}
 fn cell(q: vec3i) -> i32 { return q.x + i32(P.nx) * (q.y + i32(P.ny) * q.z); }
 fn sample(p: vec3f) -> vec4f {
   let b = clamp(vec3i(floor(p)), vec3i(0), vec3i(i32(P.nx), i32(P.ny), i32(P.nz)) - 2);
@@ -628,9 +652,10 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     // Eddies fade where the air is slow, and stop next to the model so they never push a particle into it
     let near = flags[cell(vec3i(round(clamp(p.pos.xyz, vec3f(0.0), vec3f(f32(P.nx), f32(P.ny), f32(P.nz)) - 2.0))))] & 7u;
     let sway = select(P.sway * min(length(m.xyz), P.u0), 0.0, near == ${SKIN}u);
-    p.pos = vec4f(p.pos.xyz + (m.xyz + sway * eddies(p.pos.xyz)) * P.steps, p.pos.w);
+    let from0 = p.pos.xyz; let to0 = from0 + (m.xyz + sway * eddies(from0)) * P.steps; let round0 = dodge(from0, to0);
+    p.pos = vec4f(round0, p.pos.w);
     let left = dot(m.xyz, m.xyz) / (P.u0 * P.u0) + 0.6667 * m.w / (P.u0 * P.u0);
-    p.vel = vec4f(m.xyz, mix(p.vel.w, clamp(left, -0.3, 1.3), 0.2));
+    p.vel = vec4f(select(m.xyz, (round0 - from0) / P.steps, any(round0 != to0)), mix(p.vel.w, clamp(left, -0.3, 1.3), 0.2));
     let hi = vec3f(f32(P.nx), f32(P.ny), f32(P.nz)) - 2.0;
     let out = any(p.pos.xyz < vec3f(0.5)) || any(p.pos.xyz > hi);
     fresh = out || p.pos.w > P.fill * 3.0 || flags[cell(vec3i(round(clamp(p.pos.xyz, vec3f(0.0), hi))))] == ${SOLID}u;
@@ -766,7 +791,7 @@ export function solidify(scene, lay, grip) {
       else if ((flags[i] & 7) === SKIN) near[(flags[i] >> 3) * 16 + 15] = k + 1;
     }
   }
-  return { flags, near, frontal, shape, hub: hubs.length > 0, wings: packWings(wings) };
+  return { flags, near, frontal, shape, hub: hubs.length > 0, wings: packWings(wings, ny) };
 }
 
 export class Live {
@@ -862,9 +887,9 @@ export class Live {
       this.stepG = [[A, B], [B, A]].map(ab => Array.from({ length: hub ? TURNS : 1 }, (_, k) => bind(this.step, [...ab, flagB, this.params, this.skin, ...at(k)])));
       this.fieldG = [A, B].map(x => bind(this.field, [x, vel, flagB, this.params, this.force, this.skin, ...at(TURNS)]));
       this.liftG = [A, B].map(x => bind(this.lift, [x, this.rowB, this.nearB, this.params]));
+      this.moveG = bind(this.move, [this.parts, vel, flagB, this.params, this.score, this.plateB]);
     };
     this.link();
-    this.moveG = bind(this.move, [this.parts, vel, flagB, this.params, this.score]);
     this.side = 0;
     await this.buildDrawing();
     this.sum = [0, 0]; this.avg = null; this.samples = 0;
@@ -877,8 +902,8 @@ export class Live {
     if (old) d.queue.onSubmittedWorkDone().then(() => old.destroy()).catch(() => {});
   }
   setWings(w) {
-    const d = this.device, old = [this.rowB, this.nearB], U = GPUBufferUsage;
-    [this.rowB, this.nearB] = [w.rows, w.cells].map(x => { const b = d.createBuffer({ size: x.byteLength, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC }); d.queue.writeBuffer(b, 0, x); return b; });
+    const d = this.device, old = [this.rowB, this.nearB, this.plateB], U = GPUBufferUsage;
+    [this.rowB, this.nearB, this.plateB] = [w.rows, w.cells, w.plates].map(x => { const b = d.createBuffer({ size: x.byteLength, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC }); d.queue.writeBuffer(b, 0, x); return b; });
     this.rowN = w.count; this.rowPart = w.part; this.push = null;
     if (old[0]) d.queue.onSubmittedWorkDone().then(() => old.forEach(b => b.destroy())).catch(() => {});
   }
