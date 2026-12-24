@@ -15,7 +15,7 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
 
 ## Good to know
 
-- **Play wind** runs a coarse simulation on the graphics card. It's for seeing the flow, not for numbers. On cars its drag comes out within about 25% of Measure drag. On round shapes air still breaks away too early. On planes the flow and lift are roughly right, but the live view can't work out their drag. It plays in slow motion, because the graphics card can't work the air out any faster.
+- **Play wind** runs a coarse simulation on the graphics card. It's for seeing the flow, not for numbers. On cars it reads about 25 to 30% more drag than Measure drag (checked on one game model and one simple car). On round shapes air still breaks away too early. On planes the flow and lift are roughly right, but the live view can't work out their drag. It plays in slow motion, because the graphics card can't work the air out any faster.
 - Compare designs at the same quality setting. Differences between designs are more reliable than any single number.
 - The air is treated as fully turbulent and incompressible, so results are weakest for small, slow models and for wings near stall. Speeds are capped at 100 m/s (224 mph).
 - Added wheels are plain solid discs. Real spokes let some air through. Nothing flows through radiators or engines unless the model has open ducts.
