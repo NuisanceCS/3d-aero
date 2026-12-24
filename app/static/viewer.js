@@ -71,9 +71,12 @@ export function drawLegend(cv) {
 
 const partMesh = new Map();        // id: { pos, idx, sealed, geo }, kept because big ones are slow to rebuild
 let partsShown = [];
-function clear() {
+function clearParts() {
   for (const p of partsShown) for (const m of p.meshes) { stage.remove(m); m.material.dispose(); }
   partsShown = [];
+}
+function clear() {
+  clearParts();
   if (body) stage.remove(body);        // kept, because big models are slow to rebuild
   stage.remove(arranger.group);
   stage.traverse(o => { o.geometry?.dispose(); o.material?.dispose?.(); });
@@ -348,7 +351,7 @@ function axleArrows(axles, box) {
 }
 
 focusBox = new FocusBox({ host: canvas.parentElement, canvas, camera, controls, body: () => body, changed: tellFocus, busy: () => !!live });
-const partDrag = new PartDrag({ host: canvas.parentElement, canvas, camera, controls, parts: () => live ? null : partsShown.filter(p => !p.ghost), body: () => body });
+const partDrag = new PartDrag({ host: canvas.parentElement, canvas, camera, controls, parts: () => partsShown.filter(p => !p.ghost), body: () => body });
 const wheelDrag = new WheelDrag({ host: canvas.parentElement, canvas, camera, controls, wheels: () => live ? null : wheels?.list, body: () => body });
 /** Let wheels be dragged. fn gets (start, axle, metres along the car, metres inwards) and answers what to say about it. */
 export const onWheels = fn => { wheelDrag.moved = fn; };
@@ -413,8 +416,8 @@ function drawParts(list) {
     const meshes = placeParts([p]).map(q => {
       const m = new THREE.Mesh(partMesh.get(p.key).geo, new THREE.MeshStandardMaterial({ roughness: 0.7, side: THREE.DoubleSide,
         color: p.ghost || p.on ? '#f2b33d' : dark.matches ? '#8fa9c9' : '#8fa8c6', transparent: !!p.ghost, opacity: p.ghost ? 0.22 : 1, depthWrite: !p.ghost }));
-      m.matrixAutoUpdate = false; m.matrix.copy(partMatrix(q)); m.matrixWorldNeedsUpdate = true;
-      stage.add(m);
+      m.matrixAutoUpdate = false; m.matrix.copy(partMatrix(q));
+      stage.add(m); m.updateMatrixWorld(true);
       return m;
     });
     partsShown.push({ id: p.id, ghost: p.ghost, meshes });
@@ -475,6 +478,22 @@ export function showModel({ rot, base, scale, onGround, gap, wheel, parts = [] }
   if (refit) fit();
 }
 
+/** Change only the parts, leaving everything else on screen alone. Answers their triangles, for the live view to draw. */
+export function setParts(list) {
+  clearParts();
+  drawParts(list);
+  placed.parts = placeParts(list.filter(p => !p.ghost));
+  return partFlat();
+}
+function partFlat() {
+  const list = placed.parts || [], out = new Float32Array(list.reduce((s, q) => s + partMesh.get(q.key).idx.length * 3, 0)), v = new THREE.Vector3();
+  let at = 0;
+  for (const q of list) {
+    const { pos, idx } = partMesh.get(q.key), m = partMatrix(q);
+    for (const i of idx) { v.fromArray(pos, i * 3).applyMatrix4(m).toArray(out, at); at += 3; }
+  }
+  return out;
+}
 /** The model as positioned now, in metres, for the live view. */
 export function liveScene() {
   const pos = new Float32Array(model.pos.length), v = new THREE.Vector3();
@@ -501,6 +520,7 @@ export function liveScene() {
   }
   const box = placed.box.clone();
   let sealed = model.sealed;
+  const partsFrom = idx.length;
   for (const q of placed.parts || []) {
     const p = partMesh.get(q.key), m = partMatrix(q), nv = all.length / 3, P = new Float32Array(all.length + p.pos.length), I = new Uint32Array(idx.length + p.idx.length);
     P.set(all); I.set(idx);
@@ -509,7 +529,7 @@ export function liveScene() {
     if (owner) { const o = new Int8Array(I.length / 3).fill(-1); o.set(owner); owner = o; }
     all = P; idx = I; sealed = sealed && p.sealed;
   }
-  return { pos: all, idx, sealed, ground: placed.ground, wheels: wheelList(), own: wheels?.own, owner,
+  return { pos: all, idx, partsFrom, sealed, ground: placed.ground, wheels: wheelList(), own: wheels?.own, owner,
     box: { min: box.min.toArray(), max: box.max.toArray() } };
 }
 export function setLive(sim, speed) { live = sim; if (speed) liveSpeed = speed; }

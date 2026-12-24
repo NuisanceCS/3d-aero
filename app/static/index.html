@@ -184,6 +184,7 @@
       <label id="swayRow">Natural drift<input id="sway" type="range" min="0" max="100" value="30" aria-label="How much particles drift about by themselves" title="Small random eddies, like real air. Changes how the particles look, not the air or the drag."></label>
       <label id="countRow"><span>Particles</span><b id="countText"></b><input id="count" type="range" min="5000" max="200000" step="5000" value="40000" aria-label="Number of particles"></label></div>
     <div id="empty"><h2>Add a model to start</h2><p>Drop a 3D file anywhere in this window.</p></div>
+    <div id="toast" hidden role="status"></div>
     <div id="busy" hidden role="status"><b id="busyText"></b><div class="bar"><i id="busyBar"></i></div>
       <svg id="live" viewBox="0 0 320 90" hidden aria-label="Drag coefficient while the test runs"></svg>
       <div class="row"><button id="finish" hidden>Finish now</button><button id="cancel">Stop</button></div></div>

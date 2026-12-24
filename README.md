@@ -17,9 +17,12 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
    - **Setup** and **Last result** at the top left switch between the two.
 8. To try a part, such as a wing, save it as its own file and press **Add a part**. The app lays it down like a wing above the tail, or leaves it where it is if you drew it in the car's own file. Drag it into place in the view, or type the numbers. Tick **One on each side** for a mirrored pair. Untick a part to take it off the car. Most of the detail goes to the part, the rest of the model is done roughly, and you get the part's own drag and downforce.
    - **Find the best spot** tests the part at several heights, places along the car and angles, plus once without it, and ranks the spots by downforce, drag or both. The see-through copies show what will be tested. **Use the best spot** moves the part there.
+   - Parts can be added, dragged and taken off while Play wind is running. The air adjusts to them within a few moments.
    - The part can touch or sink into the car. Air can't get between two pieces that overlap.
    - If the part is already joined to the model, tick **Focus on one part** instead, click it, and pull the dots to fit the box. Test with and without the part using the same box.
 9. Tick two or more tests to compare them.
+
+**Ctrl+Z** takes back the last change to the setup, and **Ctrl+Y** or **Ctrl+Shift+Z** puts it back: moving parts and wheels, turning the model, sizes, wind and everything else on the left. It starts afresh when you pick another model or reopen the app. Deleting models, parts and tests can't be undone.
 
 ## Good to know
 
@@ -38,7 +41,7 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
 | `app` | The app itself |
 | `library`, `runs` | Your models and test results |
 | `solver`, `mpi` | OpenFOAM v2512 (GPL) and Microsoft MPI, unpacked here rather than installed |
-| `tests` | `test_geometry.py` checks importing, `test_wheels.py` checks wheels, `test_parts.py` and `test_spots.mjs` check separate parts and their ranking, `validate.py` checks drag against published figures |
+| `tests` | `test_geometry.py` checks importing, `test_wheels.py` checks wheels, `test_parts.py` and `test_spots.mjs` check separate parts and their ranking, `test_history.mjs` checks undo, `validate.py` checks drag against published figures |
 
 ## Setting it up from GitHub
 

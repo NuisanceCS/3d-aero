@@ -666,6 +666,33 @@ fn ramp(t: f32) -> vec3f {      // energy lost: none, half, all
 
 // ---------------------------------------------------------------- the running simulation
 
+/** Everything the air needs to know about the model: what each cell is, and how the surface lies in the cells beside it. */
+export function solidify(scene, lay, grip) {
+  const [nx, ny, nz] = lay.dims, n = nx * ny * nz;
+  const solid = (scene.sealed === false ? voxelizeOpen : voxelize)(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims);
+  const flags = flagCells(solid, lay.dims, scene.ground, scene.still);
+  const seen = new Uint8Array(ny * nz);
+  for (let c = 0; c < n; c++) if (flags[c] === SOLID) seen[Math.floor(c / nx)] = 1;
+  const near = surface(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims, flags, grip, scene.wheels, scene.owner, scene.still);
+  const frontal = seen.reduce((a, b) => a + b, 0);
+  if (!frontal) throw new Error('This model is too thin for the live view.');
+
+  // Cells the spokes sweep through. They stay air, but remember which wheel they're in
+  const hubs = (scene.wheels || []).map((w, k) => ({ ...w, k, S: spokes(w) })).filter(w => w.rim > 0).slice(0, 8);
+  const shape = new Float32Array(96), cell = (q, k) => (q - lay.origin[k]) / lay.dx;
+  for (const { c, axis, r, w: wide, k, S: m } of hubs) {
+    const C = c.map(cell), R = m.bore / lay.dx, far = Math.ceil(r / lay.dx);
+    shape.set([...C, r / lay.dx, axis[0], axis[1], m.at / lay.dx, R, m.hub / lay.dx, m.half / lay.dx, m.thick / lay.dx, scene.still ? 0 : 1], k * 12);
+    for (let z = Math.max(0, Math.round(C[2]) - far); z <= Math.round(C[2]) + far; z++) for (let y = Math.max(0, Math.round(C[1]) - far); y <= Math.min(ny - 1, Math.round(C[1]) + far); y++) for (let x = Math.round(C[0]) - far; x <= Math.round(C[0]) + far; x++) {
+      const v = [x - C[0], y - C[1], z - C[2]], h = v[0] * axis[0] + v[1] * axis[1], i = x + nx * (y + ny * z);
+      if (Math.abs(h) > wide / lay.dx / 2 || Math.hypot(v[0] - h * axis[0], v[1] - h * axis[1], v[2]) > R + 0.5) continue;
+      if (flags[i] === FLUID) flags[i] = FLUID | (k + 1) << 3;
+      else if ((flags[i] & 7) === SKIN) near[(flags[i] >> 3) * 16 + 15] = k + 1;
+    }
+  }
+  return { flags, near, frontal, shape, hub: hubs.length > 0 };
+}
+
 export class Live {
   /**
    * scene: {pos, idx, box:{min,max}, ground} in metres, wind towards +x.
@@ -698,28 +725,8 @@ export class Live {
     const lay = layout(scene.box, scene.ground, budget);
     this.lay = lay;
     const [nx, ny, nz] = lay.dims, n = nx * ny * nz;
-    const solid = (scene.sealed === false ? voxelizeOpen : voxelize)(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims);
-    const flags = flagCells(solid, lay.dims, scene.ground, scene.still);
-    const seen = new Uint8Array(ny * nz);
-    for (let c = 0; c < n; c++) if (flags[c] === SOLID) seen[Math.floor(c / nx)] = 1;
-    const near = surface(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims, flags, this.grip, scene.wheels, scene.owner, scene.still);
-    this.frontal = seen.reduce((a, b) => a + b, 0);
-    if (!this.frontal) throw new Error('This model is too thin for the live view.');
-
-    // Cells the spokes sweep through. They stay air, but remember which wheel they're in
-    const hubs = (scene.wheels || []).map((w, k) => ({ ...w, k, S: spokes(w) })).filter(w => w.rim > 0).slice(0, 8);
-    const shape = new Float32Array(96), cell = (q, k) => (q - lay.origin[k]) / lay.dx;
-    for (const { c, axis, r, w: wide, k, S: m } of hubs) {
-      const C = c.map(cell), R = m.bore / lay.dx, far = Math.ceil(r / lay.dx);
-      shape.set([...C, r / lay.dx, axis[0], axis[1], m.at / lay.dx, R, m.hub / lay.dx, m.half / lay.dx, m.thick / lay.dx, scene.still ? 0 : 1], k * 12);
-      for (let z = Math.max(0, Math.round(C[2]) - far); z <= Math.round(C[2]) + far; z++) for (let y = Math.max(0, Math.round(C[1]) - far); y <= Math.min(ny - 1, Math.round(C[1]) + far); y++) for (let x = Math.round(C[0]) - far; x <= Math.round(C[0]) + far; x++) {
-        const v = [x - C[0], y - C[1], z - C[2]], h = v[0] * axis[0] + v[1] * axis[1], i = x + nx * (y + ny * z);
-        if (Math.abs(h) > wide / lay.dx / 2 || Math.hypot(v[0] - h * axis[0], v[1] - h * axis[1], v[2]) > R + 0.5) continue;
-        if (flags[i] === FLUID) flags[i] = FLUID | (k + 1) << 3;
-        else if ((flags[i] & 7) === SKIN) near[(flags[i] >> 3) * 16 + 15] = k + 1;
-      }
-    }
-    const hub = hubs.length > 0;
+    const { flags, near, frontal, shape, hub } = solidify(scene, lay, this.grip);
+    this.frontal = frontal;
 
     const buf = (size, usage) => d.createBuffer({ size, usage });
     const S = GPUBufferUsage.STORAGE, C = GPUBufferUsage.COPY_DST, U = GPUBufferUsage.UNIFORM;
@@ -727,8 +734,7 @@ export class Live {
     this.f = [buf(n * 76, S | C), buf(n * 76, S | C)];
     const flagB = buf(n * 4, S | C), vel = buf(n * 16, S);
     fill(flagB, flags);
-    const skin = buf(Math.max(16, near.byteLength), S | C);
-    fill(skin, near);
+    this.setSkin(near);
     // Start with the wind already blowing everywhere. Boundary cells are never
     // rewritten, so they keep feeding in clean wind from both buffers.
     const uu = 1.5 * U0 * U0, row = new Float32Array(n);
@@ -743,13 +749,8 @@ export class Live {
     this.parts = buf(MOST * 48, S | C | GPUBufferUsage.COPY_SRC);
     this.score = buf(GY * GZ * 8, S | C | GPUBufferUsage.COPY_SRC);
     this.flight = nx / U0;                       // steps for the wind to cross the tunnel
-    const b = scene.box, g = k => [(b.min[k] - lay.origin[k]) / lay.dx, (b.max[k] - lay.origin[k]) / lay.dx];
-    this.report = Math.min(nx - 4, g(0)[1] + 0.25 * (g(0)[1] - g(0)[0]));   // just behind the model
+    this.aim(scene.box);
     this.fillParticles(0, MOST, true);
-
-    // Particles start in a window a bit larger than the model's outline
-    const [y0, y1] = g(1), [z0, z1] = g(2), my = 0.12 * (y1 - y0) + 0.12 * (z1 - z0), mz = 0.35 * (z1 - z0);
-    this.emit = [Math.max(1.5, y0 - my), Math.max(1, z0 - mz), Math.min(ny - 2.5, y1 + my), Math.min(nz - 2.5, z1 + mz)];
 
     const compute = async code => {
       const module = d.createShaderModule({ code });
@@ -763,12 +764,68 @@ export class Live {
     const wheelB = hub && buf(384, U | C), at = k => hub ? [wheelB, { buffer: this.turn, offset: k * 256, size: 16 }] : [];
     this.turn = hub ? buf((TURNS + 1) * 256, U | C) : null;
     if (hub) fill(wheelB, shape);
-    this.stepG = [[A, B], [B, A]].map(ab => Array.from({ length: hub ? TURNS : 1 }, (_, k) => bind(this.step, [...ab, flagB, this.params, skin, ...at(k)])));
-    this.fieldG = [A, B].map(x => bind(this.field, [x, vel, flagB, this.params, this.force, skin, ...at(TURNS)]));
+    this.flagB = flagB;
+    this.link = () => {
+      this.stepG = [[A, B], [B, A]].map(ab => Array.from({ length: hub ? TURNS : 1 }, (_, k) => bind(this.step, [...ab, flagB, this.params, this.skin, ...at(k)])));
+      this.fieldG = [A, B].map(x => bind(this.field, [x, vel, flagB, this.params, this.force, this.skin, ...at(TURNS)]));
+    };
+    this.link();
     this.moveG = bind(this.move, [this.parts, vel, flagB, this.params, this.score]);
     this.side = 0;
     await this.buildDrawing();
     this.sum = [0, 0]; this.avg = null; this.samples = 0;
+  }
+
+  setSkin(near) {
+    const old = this.skin, d = this.device;
+    this.skin = d.createBuffer({ size: Math.max(16, near.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    d.queue.writeBuffer(this.skin, 0, near);
+    if (old) d.queue.onSubmittedWorkDone().then(() => old.destroy()).catch(() => {});
+  }
+  /** Where particles start, a window a bit larger than the model's outline, and where to look at what they lost: just behind it. */
+  aim(b) {
+    const { lay } = this, [nx, ny, nz] = lay.dims, g = k => [(b.min[k] - lay.origin[k]) / lay.dx, (b.max[k] - lay.origin[k]) / lay.dx];
+    this.report = Math.min(nx - 4, g(0)[1] + 0.25 * (g(0)[1] - g(0)[0]));
+    const [y0, y1] = g(1), [z0, z1] = g(2), my = 0.12 * (y1 - y0) + 0.12 * (z1 - z0), mz = 0.35 * (z1 - z0);
+    this.emit = [Math.max(1.5, y0 - my), Math.max(1, z0 - mz), Math.min(ny - 2.5, y1 + my), Math.min(nz - 2.5, z1 + mz)];
+  }
+
+  /** Change the parts on the model while the air keeps moving. The model itself has to be the same.
+   *  Answers false if they need a bigger tunnel, so the wind has to be started again. */
+  async reshape(scene) {
+    const { lay } = this, end = lay.dims.map((n, k) => lay.origin[k] + n * lay.dx), was = this.first ??= this.scene.box;
+    for (let k = 0; k < 3; k++) {
+      if (end[k] - scene.box.max[k] < 0.6 * (end[k] - was.max[k])) return false;
+      if (!(k === 2 && scene.ground) && scene.box.min[k] - lay.origin[k] < 0.6 * (was.min[k] - lay.origin[k])) return false;
+    }
+    const job = this.job = (this.job || 0) + 1;
+    this.worker ??= new Worker('/reshape.js', { type: 'module' });
+    this.drop?.();
+    const r = await new Promise((done, fail) => {
+      this.drop = () => done(null);
+      const on = e => { if (e.data.job === job) { this.worker.removeEventListener('message', on); e.data.error ? fail(new Error(e.data.error)) : done(e.data); } };
+      this.worker.addEventListener('message', on);
+      this.worker.onerror = () => fail(new Error('The part couldn\'t be put in the wind.'));
+      this.worker.postMessage({ job, scene, lay, grip: this.grip });
+    });
+    if (!r || this.dead || job !== this.job) return true;            // moved again meanwhile
+    this.device.queue.writeBuffer(this.flagB, 0, r.flags);
+    this.setSkin(r.near);
+    this.link();
+    this.scene = scene; this.frontal = r.frontal; this.aim(scene.box);
+    this.sum = [0, 0]; this.avg = null; this.samples = 0; this.since = this.time;
+    return true;
+  }
+  /** True once the air has had time to settle round the model as it is now. */
+  get formed() { return this.time > (this.since ? this.since + 0.6 * this.flight : this.flight); }
+
+  /** Draw the separate parts, as loose triangles. */
+  showParts(flat) {
+    const d = this.device, old = this.extra;
+    this.extraN = flat.length / 3;
+    this.extra = this.extraN ? d.createBuffer({ size: flat.length * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }) : null;
+    if (this.extra) d.queue.writeBuffer(this.extra, 0, flat);
+    if (old) d.queue.onSubmittedWorkDone().then(() => old.destroy()).catch(() => {});
   }
 
   /** Queue particles for release. At the start the scouts go first and the rest wait for what they find. */
@@ -790,7 +847,7 @@ export class Live {
     this.ctx.configure({ device: d, format: this.format, alphaMode: 'opaque' });
     const V = GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST;
     const flat = [], turning = [];           // wheels are drawn on their own, so they can spin
-    for (let t = 0; t < scene.idx.length; t += 3) {
+    for (let t = 0; t < (scene.partsFrom ?? scene.idx.length); t += 3) {
       const o = scene.owner ? scene.owner[t / 3] : -1, w = scene.wheels?.[o];
       for (let i = t; i < t + 3; i++) {
         const q = scene.idx[i] * 3;
@@ -945,6 +1002,7 @@ export class Live {
     r.setBindGroup(0, this.drawG);
     if (this.scene.ground && camera.position.z > 0) { r.setPipeline(this.roadP); r.setVertexBuffer(0, this.road); r.draw(6); }
     r.setPipeline(this.meshP); r.setVertexBuffer(0, this.mesh); r.draw(this.meshN);
+    if (this.extra) { r.setVertexBuffer(0, this.extra); r.draw(this.extraN); }
     if (this.wheelN) { r.setPipeline(this.wheelP); r.setVertexBuffer(0, this.wheelMesh); r.draw(this.wheelN); }
     r.setPipeline(this.dustP); r.draw(6, this.count);
     r.end();
@@ -958,6 +1016,7 @@ export class Live {
 
   destroy() {
     this.dead = true;
+    this.worker?.terminate();
     this.device?.destroy();
   }
 }

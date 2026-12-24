@@ -2,6 +2,7 @@ import * as V from '/viewer.js';
 import { Live, supported } from '/live.js';
 import { RIMS, tyresFor, tyreTall, pickTyre } from '/wheels.js';
 import * as P from '/parts.js';
+import { History } from '/history.js';
 
 const $ = id => document.getElementById(id);
 const api = async (path, opt = {}) => {
@@ -114,7 +115,7 @@ let parts = [], sel = null, groupId = null, goal = 'down';
 const fresh = new Set(), fetching = new Set();      // just added, still to be placed; and being loaded
 const partModel = id => state.models.find(m => m.id === id && m.role === 'part');
 const keyOf = id => `${id}:${partModel(id)?.version}`;
-const ready = p => p.on && partModel(p.id)?.status === 'ready' && V.hasPart(keyOf(p.id));
+const ready = p => p.on && p.rot && partModel(p.id)?.status === 'ready' && V.hasPart(keyOf(p.id));
 const spec = (p, more) => ({ key: keyOf(p.id), id: p.id, turn: P.partTurn(p), scale: p.scale, at: [p.x, p.y, p.z], mirror: p.mirror, on: p.id === sel, ...more });
 const chosen = () => parts.find(p => p.id === sel && ready(p));
 let carIs = {};
@@ -166,8 +167,8 @@ async function loadParts() {
       if (!V.hasPart(key)) V.loadPart(key, await (await api(`models/${p.id}/mesh`)).arrayBuffer(), m.report?.sealed !== false);
       if (on !== modelId) continue;
       if (!p.rot) { partNote(firstPlace(p)); sel = p.id; }
-      if (live || starting) continue;
-      if (!shown) preview(fresh.has(p.id));
+      if (live || starting) refreshParts();
+      else if (!shown) preview(fresh.has(p.id));
       fresh.delete(p.id); remember(); drawPartList();
     } catch (e) { partNote(e.message); } finally { fetching.delete(key); }
   }
@@ -180,15 +181,35 @@ async function addPart(file) {
   catch (e) { partNote(e.message); }
 }
 async function usePart(m) {
+  const had = parts.find(p => p.id === m.id);
+  if (had) { had.on = true; sel = m.id; drawPartList(); return; }        // never twice
   parts.push({ id: m.id, on: true, rot: null, scale: 1, x: 0, y: 0, z: 0, angle: 0, mirror: false });
   fresh.add(m.id); sel = m.id;
-  partNote('Getting the part ready…');
+  partNote('Getting the part ready…'); drawPartList();
   await poll();
 }
 $('pickPart').onclick = () => $('partFile').click();
 $('partFile').onchange = () => { if ($('partFile').files[0]) addPart($('partFile').files[0]); $('partFile').value = ''; };
-/** Back to the setup if something else is on screen, so changes can be seen. */
-function showSetup() { runId = null; preview(false); render(); }
+/** Back to the setup if something else is on screen, so changes can be seen. Wind that's playing carries on. */
+function showSetup() { runId = null; if (live || starting) refreshParts(); else preview(false); render(); }
+const partsOn = () => arranging ? [] : parts.filter(ready);
+let inAir = null;           // the parts the live wind knows about
+const airKey = () => JSON.stringify(partsOn().map(p => spec(p, { on: 0 })));
+/** Show the parts as they are now. In the live wind the air is told too, once a part is let go. */
+async function refreshParts(done = true) {
+  if (!live && !starting) return preview(false);
+  const on = partsOn(), flat = V.setParts(on.map(p => spec(p)));
+  V.onParts(on.length ? movePart : null);
+  syncPart(); focusNote();
+  if (!live) return;                    // startLive looks again when it's ready
+  live.showParts(flat);
+  if (!done || airKey() === inAir) return;
+  inAir = airKey();
+  const sim = live;
+  try { if (!await sim.reshape(liveModel()) && sim === live) { stopLive(); startLive(); } }
+  catch (e) { if (sim === live) { stopLive(); notice(e.message, 'bad'); preview(false); } }
+}
+const liveModel = () => ({ ...V.liveScene(), still: grounded() && !$('moving').checked });
 function drawPartList() {
   const all = state.models.filter(m => m.role === 'part').sort((a, b) => a.created - b.created);
   $('partList').replaceChildren(...all.map(m => {
@@ -199,6 +220,7 @@ function drawPartList() {
     }, () => remove('models/' + m.id, m.name));
     const c = el('input', { type: 'checkbox', checked: !!p?.on, ariaLabel: `Put ${m.name} on this model` });
     c.onchange = async () => {
+      const p = parts.find(q => q.id === m.id);
       if (!p) return void usePart(m);
       p.on = c.checked; sel = p.on ? p.id : sel === p.id ? null : sel;
       await loadParts(); showSetup(); drawPartList(); remember();
@@ -211,7 +233,7 @@ function drawPartList() {
 }
 function syncPart() {
   const p = chosen();
-  $('partOpts').hidden = !p || !!shown || !!live || arranging;
+  $('partOpts').hidden = !p || !!shown || arranging;
   $('focusRow').hidden = parts.some(ready);
   if (!p) return;
   const mm = x => Math.round(x * 1000), put = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; }, [L] = carSize();
@@ -222,7 +244,7 @@ function syncPart() {
   $('ptM').checked = p.mirror;
   trySync();
 }
-function partChanged(done = true) { const p = chosen(); if (p) lift(p); preview(false); if (done) remember(); }
+function partChanged(done = true) { const p = chosen(); if (p) lift(p); refreshParts(done); if (done) remember(); }
 for (const [id, fn] of Object.entries({
   ptZ: (p, x) => { p.z += x / 1000 - heightOf(p); }, ptX: (p, x) => { const L = carSize()[0]; p.x = p.x < 0 ? x / 1000 - L / 2 : L / 2 - x / 1000; },
   ptY: (p, x) => { p.y = x / 1000; }, ptA: (p, x) => { p.angle = Math.max(-90, Math.min(90, x)); },
@@ -236,7 +258,7 @@ $('ptTail').onclick = () => { toTail(chosen()); partChanged(); };
 function movePart(id, start, by) {
   const p = parts.find(q => q.id === id);
   if (!start) { sel = id; drawPartList(); return { x: p.x, y: p.y, z: p.z }; }
-  if (!by) return void (drawPartList(), remember());
+  if (!by) return void (partChanged(), drawPartList());
   const d = V.inCar(by), y = start.y + d[1];
   Object.assign(p, { x: start.x + d[0], y: !p.mirror && Math.abs(y) < 0.03 * carSize()[1] ? 0 : y, z: start.z + d[2] });
   partChanged(false);
@@ -261,7 +283,7 @@ function trySync() {
   $('trGo').textContent = one ? 'Test with and without it' : `Test ${k} spots`;
   $('trGo').disabled = !!trouble;
 }
-for (const id of ['trZ', 'trX', 'trA', 'trZs', 'trXs', 'trAs']) $(id).onchange = () => { trySync(); preview(false); };
+for (const id of ['trZ', 'trX', 'trA', 'trZs', 'trXs', 'trAs']) $(id).onchange = () => { if (live || starting) trySync(); else preview(false); };
 const KIND = {
   car: 'Sits on a road.',
   plane: 'Flies in open air. Drag and lift are rated against wing area.',
@@ -316,7 +338,7 @@ function preview(refit) {
   if (!modelId || modelVer == null) return;
   stopLive();
   shown = null;
-  const on = arranging ? [] : parts.filter(p => ready(p) && p.rot).map(p => spec(p)), p = on.length && chosen(), many = p ? spots() : [];
+  const on = partsOn().map(p => spec(p)), p = on.length && chosen(), many = p ? spots() : [];
   const ghosts = many.length > 1 && many.length <= 30 ? many.filter(q => q.x !== p.x || q.z !== p.z || q.angle !== p.angle).map(q => spec(q, { ghost: true })) : [];
   V.showModel({ rot: rotation(!arranging), base: rotation(false), scale, onGround: grounded(), gap: n('gap') / 1000, wheel: arranging ? null : wheelSpec(), parts: [...on, ...ghosts] }, refit);
   V.onParts(on.length ? movePart : null);
@@ -356,7 +378,7 @@ function setArranging(on, show = true) {
   picking(null);
   if (!on && changed) {
     if (past.length && wheels) { fitWheels(true); syncPanel(); }      // the car was turned, so its arches moved
-    remember();
+    remember(past.length ? 'same' : false);
   }
   if (show && changed) { preview(true); render(); }
 }
@@ -372,7 +394,7 @@ function reposition(next, keep = true) {
   if (keep) past.push(base);
   base = next;
   picking(null);
-  syncSize(); preview(false); remember();
+  syncSize(); preview(false); remember(!keep);
 }
 /** Turn the model so the picked side of the file faces the wind, or up. */
 function pickSide(what, axis, sign) {
@@ -462,12 +484,68 @@ $('name').oninput = () => { nameTouched = $('name').value.trim() !== ''; };
 
 // Each model's setup is remembered on this PC
 const KEEP = ['pitch', 'yaw', 'gap', 'speed', 'speedUnit', 'wing', 'lenUnit', 'rho'];
-function remember() {
-  if (!modelId || modelVer == null) return;
+function setupNow() {
   const o = { kind, base, scale, wheelMode, wheels, focus, parts: parts.filter(p => p.rot), moving: $('moving').checked };
   for (const k of KEEP) o[k] = $(k).value;
-  localStorage.setItem('setup-' + modelId, JSON.stringify(o));
+  return o;
 }
+/** how: true takes back the last step, 'same' makes this part of it. */
+function remember(how) {
+  if (!modelId || modelVer == null) return;
+  localStorage.setItem('setup-' + modelId, JSON.stringify(setupNow()));
+  if (how === true && history.past.length) history.back();
+  if (how === true || how === 'same') history.now = moment();
+  if (!V.dragging() && !fresh.size) history.note(moment());        // a whole drag is one step
+}
+// ---- undo and redo
+const history = new History(), TRIES = ['trZ', 'trX', 'trA', 'trZs', 'trXs', 'trAs'];
+const moment = () => JSON.stringify({ ...setupNow(), quality, tries: TRIES.map(id => $(id).value) });
+addEventListener('pointerup', () => setTimeout(remember));
+/** Put a remembered setup back into the panel. */
+function restore(o) {
+  ({ kind, base, scale, wheelMode = 'none', wheels = null, focus = null, parts = [] } = o);
+  parts = parts.filter((p, i) => parts.findIndex(q => q.id === p.id) === i);
+  for (const k of KEEP) if (o[k] != null) $(k).value = o[k];
+  $('moving').checked = o.moving ?? true;
+  for (const k of ['pitch', 'yaw']) $(k + 'Slide').value = n(k);
+  syncAir();
+  $('unit').value = [...$('unit').options].find(u => +u.value === scale)?.value || 'custom';
+}
+let told;
+function tell(text) {
+  $('toast').textContent = text; $('toast').hidden = false;
+  clearTimeout(told); told = setTimeout(() => { $('toast').hidden = true; }, 1400);
+}
+function travel(forward) {
+  if (!modelId || modelVer == null || V.dragging()) return;
+  document.activeElement?.blur();                // a field being typed in keeps its text otherwise
+  const was = JSON.stringify({ ...setupNow(), ...APART }), kindWas = kind, state = forward ? history.forward() : history.back();
+  if (!state) return tell(forward ? 'Nothing to redo' : 'Nothing to undo');
+  const o = JSON.parse(state), sel0 = sel;
+  parts = []; restore(o);
+  parts = parts.filter(p => partModel(p.id));
+  quality = o.quality; TRIES.forEach((id, i) => { $(id).value = o.tries[i]; });
+  sel = parts.find(p => p.on && p.id === sel0)?.id ?? parts.find(p => p.on)?.id ?? null;
+  localStorage.setItem('setup-' + modelId, JSON.stringify(setupNow()));
+  runId = null;
+  syncPanel(); syncSize(); suggestName();
+  const wind = live && was !== JSON.stringify({ ...setupNow(), ...APART });
+  if (live && !wind || starting) refreshParts(); else preview(kind !== kindWas);
+  if (wind) startLive();                         // the model itself changed, so the air starts again
+  drawPartList(); render(); loadParts();
+  tell(forward ? 'Redone' : 'Undone');
+}
+let typed = null;             // what the field in use held when it was last settled
+addEventListener('focusin', e => { typed = e.target.value; });
+addEventListener('change', e => { typed = e.target.value; });
+addEventListener('keydown', e => {
+  const key = e.key.toLowerCase(), redo = key === 'y' || key === 'z' && e.shiftKey;
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || key !== 'z' && key !== 'y' || arranging && !redo) return;
+  // Half-typed text and names are the field's own to undo
+  if (e.target.matches?.('input:not([type]), input[type=text], textarea') || e.target.matches?.('input[type=number]') && e.target.value !== typed) return;
+  e.preventDefault();
+  if (!arranging) travel(redo);
+});
 function recall(id) {
   try { return JSON.parse(localStorage.getItem('setup-' + id)); } catch { return null; }
 }
@@ -518,6 +596,7 @@ function selectModel(id) {
     nameTouched = false; modelVer = null; wheelMode = 'none'; wheels = null; focus = null; parts = []; sel = null; $('gap').value = 0;
     showFix(state.models.find(x => x.id === id)?.options || {});
   } else if (modelVer != null) { runId = null; preview(true); }
+  if (id !== modelId) history.start(null);
   modelId = id; runId = groupId = null;
   render();
   loadModel();
@@ -536,12 +615,8 @@ async function loadModel() {
     if (first) {
       scale = m.report.unit;
       if (kept) {
-        ({ kind, base, scale, wheelMode = 'none', wheels = null, focus = null, parts = [] } = kept);
+        restore(kept);
         sel = parts.find(p => p.on)?.id ?? null;
-        for (const k of KEEP) if (kept[k] != null) $(k).value = kept[k];
-        $('moving').checked = kept.moving ?? true;
-        for (const k of ['pitch', 'yaw']) $(k + 'Slide').value = n(k);
-        syncAir();
         if (wheelMode !== 'none' && !wheels) fitWheels();       // saved before wheels had real sizes
       } else {
         guessed = V.guessPosition();
@@ -553,6 +628,7 @@ async function loadModel() {
     }
     syncPanel(); syncSize(); suggestName(); preview(true); drawPartList(); render();
     loadParts();
+    if (first) history.start(moment());
     if (first && !kept) setArranging(true);          // a new model: check it before anything else
   } catch (e) { notice(e.message, 'bad'); } finally { loading = null; }
 }
@@ -724,8 +800,11 @@ function stopLive() {
   const c = $('live3d').cloneNode(); $('live3d').replaceWith(c);
   liveButtons();
 }
+// What the wind doesn't have to be started again for
+const APART = { parts: 0, focus: 0, speed: 0, speedUnit: 0, lenUnit: 0, wing: 0 };
 async function startLive() {
   if (starting) return;
+  let began;
   if (!supported()) return notice('Play needs an up-to-date Edge or Chrome with graphics acceleration on.', 'bad');
   setArranging(false);
   runId = null;
@@ -734,13 +813,15 @@ async function startLive() {
   await new Promise(r => setTimeout(r, 30));           // let the button repaint first
   try {
     $('live3d').hidden = false;
-    live = await Live.create($('live3d'), { ...V.liveScene(), still: grounded() && !$('moving').checked }, {
+    inAir = airKey(); began = JSON.stringify({ ...setupNow(), ...APART });
+    live = await Live.create($('live3d'), liveModel(), {
       count: +$('count').value,
       budget: kind === 'plane' ? 7e6 : 6e6,           // wings are thin, so they need smaller cells
       grip: kind !== 'plane', speed: speedMs(), nu: 1.48e-5 * 1.225 / Math.max(0.05, n('rho')),
       onLost: () => { stopLive(); notice('The graphics card stopped the live wind. Press Play to try again.', 'bad'); } });
     live.running = true; live.sway = $('sway').value / 100;
     V.setLive(live, speedMs);
+    live.showParts(V.setParts(partsOn().map(p => spec(p))));
     $('modes').hidden = true; $('legend').hidden = $('calmRow').hidden = $('countRow').hidden = $('swayRow').hidden = false; $('legNote').hidden = true;
     $('legTitle').textContent = 'Energy the air has lost to drag';
     $('legLo').textContent = 'None'; $('legMid').textContent = 'Half'; $('legHi').textContent = 'All';
@@ -753,6 +834,9 @@ async function startLive() {
     notice(e.message, 'bad');
   }
   starting = false; liveButtons(); render();
+  if (!live) return;
+  // Changed while it was getting ready?
+  if (JSON.stringify({ ...setupNow(), ...APART }) !== began) { stopLive(); startLive(); } else refreshParts();
 }
 function readout() {
   if (!live) return;
@@ -761,7 +845,7 @@ function readout() {
   const row = (a, b) => dl.append(el('dt', { textContent: a }), el('dd', { textContent: b }));
   row('Wind', `${fmt(n('speed'))} ${$('speedUnit').selectedOptions[0].text}`);
   if (slow) row('Slow motion', slow > 1.5 ? `${fmt(slow, 2)}× slower` : 'real time');
-  $('roMsg').textContent = live.time > live.flight ? 'Live view is for seeing the flow. For numbers, press Measure drag.' : 'The flow is still forming.';
+  $('roMsg').textContent = live.formed ? 'Live view is for seeing the flow. For numbers, press Measure drag.' : live.since ? 'The air is settling around the change.' : 'The flow is still forming.';
 }
 $('play').onclick = () => { if (!live) startLive(); else { live.running = !live.running; liveButtons(); } };
 $('replay').onclick = () => { stopLive(); startLive(); };
@@ -1048,7 +1132,7 @@ async function poll() {
     if (runId && !state.runs.some(r => r.id === runId)) { runId = shown = null; preview(true); }
     for (const id of [...picked]) if (!state.runs.some(r => r.id === id)) picked.delete(id);
     if (groupId && !state.runs.some(r => r.group?.id === groupId)) groupId = null;
-    parts = parts.filter(p => partModel(p.id));
+    if (parts.some(p => !partModel(p.id))) { parts = parts.filter(p => partModel(p.id)); if (!shown) refreshParts(); }
     render();
     loadModel(); loadParts();
     for (const r of state.runs) {
