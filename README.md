@@ -15,9 +15,9 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
    - **Downforce**: blue spots are pressed down, red ones lifted. The arrows show how much lands on the front and rear wheels, if the car has wheels.
    - **Wing** (cars): how strong the air is around the car, averaged over the width of a wing. Drag the yellow wing to read a spot. It's a map of the car without that wing, so test the real one to be sure.
    - **Setup** and **Last result** at the top left switch between the two.
-8. To try a part, such as a wing, save it as its own file and press **Add a part**. The app lays it down like a wing above the tail, or leaves it where it is if you drew it in the car's own file. Drag it into place in the view, or type the numbers. Tick **One on each side** for a mirrored pair. Untick a part to take it off the car. Most of the detail goes to the part, the rest of the model is done roughly, and you get the part's own drag and downforce.
+8. To try a part, such as a wing, save it as its own file and press **Add a part**. The app lays it down like a wing above the tail, or leaves it where it is if you drew it in the car's own file. Click the part to select it, then drag it into place, pull one of its arrows to move it one way only, or type the numbers. Click beside it when you're done. Dragging a part that isn't selected only turns the view. Tick **One on each side** for a mirrored pair. Untick a part to take it off the car. Most of the detail goes to the part, the rest of the model is done roughly, and you get the part's own drag and downforce.
    - **Find the best spot** tests the part at several heights, places along the car and angles, plus once without it, and ranks the spots by downforce, drag or both. The see-through copies show what will be tested. **Use the best spot** moves the part there.
-   - Parts can be added, dragged and taken off while Play wind is running. The air adjusts to them within a few moments.
+   - Parts can be added, dragged and taken off while Play wind is running. The air adjusts to them within a few moments, and the view says whether a wing pushes down or lifts up.
    - The part can touch or sink into the car. Air can't get between two pieces that overlap.
    - If the part is already joined to the model, tick **Focus on one part** instead, click it, and pull the dots to fit the box. Test with and without the part using the same box.
 9. Tick two or more tests to compare them.
@@ -28,6 +28,7 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
 
 - **Play wind** runs a coarse simulation on the graphics card. It's for seeing the flow, not for numbers. On cars its drag has come out between 10% below and 30% above Measure drag (checked on one game model and one simple car), and it exaggerates small changes such as different wheels. On round shapes air still breaks away too early. On planes the flow and lift are roughly right, but the live view can't work out their drag. It plays in slow motion, because the graphics card can't work the air out any faster.
 - Compare designs at the same quality setting. Differences between designs are more reliable than any single number.
+- Wings are too thin for Play wind's cells, so a separate part shaped like a wing is worked out from its cross-sections instead. For the sample wing alone, its downforce was within 8% of Measure drag at 0°, 5° and 10°. On one game model, behind the roof, it was 30% too low (117 N against 170 N). Wings that are part of the car's own model, thick wings, and wings mostly touching the car don't get this, so Play wind shows too little of their downforce.
 - A part's own lift or downforce is right to about 3%, checked against theory on a plain wing. What it does to a whole car is less certain: on one game model, a finer test agreed on the downforce a wing added (168 N against 167 N) but not on its drag (24 N against 31 N). Trust the order of the spots more than small gaps.
 - The air is treated as fully turbulent and incompressible, so results are weakest for small, slow models and for wings near stall. Speeds are capped at 100 m/s (224 mph).
 - A car going straight can still show some side force, because the air behind it settles to one side. On the road it swaps sides and averages out, so ignore it unless you set a side wind.
@@ -41,7 +42,7 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
 | `app` | The app itself |
 | `library`, `runs` | Your models and test results |
 | `solver`, `mpi` | OpenFOAM v2512 (GPL) and Microsoft MPI, unpacked here rather than installed |
-| `tests` | `test_geometry.py` checks importing, `test_wheels.py` checks wheels, `test_parts.py` and `test_spots.mjs` check separate parts and their ranking, `test_history.mjs` checks undo, `validate.py` checks drag against published figures |
+| `tests` | `test_geometry.py` checks importing, `test_wheels.py` checks wheels, `test_parts.py` and `test_spots.mjs` check separate parts and their ranking, `test_lift.mjs` checks wings in Play wind, `test_history.mjs` checks undo, `validate.py` checks drag against published figures |
 
 ## Setting it up from GitHub
 

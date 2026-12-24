@@ -5,11 +5,13 @@
 // particles ride along in it. It is coarse on purpose, so it can run live.
 // Wheels are walls that move: they pass some of their speed to the air. Their spokes are thinner than a cell and
 // really turn, so they aren't walls: each step, cells partly filled with metal are pulled towards its speed.
+// Separate wings push on the air instead of being walls, see lift.js.
 // The numbers people should trust come from the OpenFOAM test instead.
 //
 // Lattice units: one cell, one step, air density 1, wind speed U0.
 
 import { spokes, wheelMesh } from '/wheels.js';
+import { wingRows, wingPush, packWings } from '/lift.js';
 
 const U0 = 0.08;
 const DIRS = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
@@ -502,6 +504,39 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   }
 }`;
 
+// Wings, see lift.js. One slice at a time: how the wind meets it, then its push on the air around it.
+const LIFT = () => COMMON + `
+struct Row { at: u32, n: u32, area: f32, lean: f32, push: vec4f };      // push: on the wing, not the air
+struct Near { c: u32, w: f32 };
+@group(0) @binding(0) var<storage, read_write> A: array<f32>;
+@group(0) @binding(1) var<storage, read_write> rows: array<Row>;
+@group(0) @binding(2) var<storage, read> cells: array<Near>;
+@group(0) @binding(3) var<uniform> P: Params;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+  let q = rows[g.x]; let N = i32(P.n);
+  if (q.n == 0u) { return; }
+  var v = vec3f(0.0);
+  for (var i = q.at; i < q.at + q.n; i++) {
+    let c = i32(cells[i].c);
+    ${DIRS.map((_, i) => `let f${i} = A[${i} * N + c];`).join(' ')}
+    ${MOMENTS}
+    v += cells[i].w * u;
+  }
+  let sp = min(length(v.xz), 0.2);
+  if (sp < 1e-5) { return; }
+  var a = atan2(v.z, v.x) - q.lean; a -= 6.2831853 * round(a / 6.2831853);
+  let stall = smoothstep(0.27, 0.47, abs(a));
+  let cl = mix(5.7 * a, 1.9 * sin(a) * cos(a), stall); let cd = 0.02 + stall * 1.9 * sin(a) * sin(a);
+  let to = v.xz / max(length(v.xz), 1e-9);
+  let F = 0.5 * sp * sp * q.area * (cl * vec2f(-to.y, to.x) + cd * to);
+  rows[g.x].push = vec4f(F.x, 0.0, F.y, 0.0);
+  for (var i = q.at; i < q.at + q.n; i++) {
+    let c = i32(cells[i].c); let G = -3.0 * cells[i].w * vec3f(F.x, 0.0, F.y);
+    ${DIRS.slice(1).map((d, k) => d[0] || d[2] ? `A[${k + 1} * N + c] += ${W(k + 1)} * (${dot(d, 'G')});` : '').join(' ')}
+  }
+}`;
+
 // pos.w: steps lived (negative while waiting to be released). vel.w: share of energy left.
 // home: the square it was released from, the most trouble it met, and whether it has reported that.
 // The score sheet holds two numbers per square: trouble met (in thousandths) and particles counted.
@@ -669,13 +704,28 @@ fn ramp(t: f32) -> vec3f {      // energy lost: none, half, all
 /** Everything the air needs to know about the model: what each cell is, and how the surface lies in the cells beside it. */
 export function solidify(scene, lay, grip) {
   const [nx, ny, nz] = lay.dims, n = nx * ny * nz;
-  const solid = (scene.sealed === false ? voxelizeOpen : voxelize)(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims);
+  const cut = idx => (scene.sealed === false ? voxelizeOpen : voxelize)(scene.pos, idx, lay.origin, lay.dx, lay.dims);
+  // Separate parts that are thin wings push on the air instead of being walls
+  const spans = scene.spans || [], rowsOf = spans.map(([a, b]) => wingRows(Float32Array.from({ length: (b - a) * 3 }, (_, i) => scene.pos[scene.idx[a + Math.floor(i / 3)] * 3 + i % 3]), lay));
+  let solid, wings = { rows: [], cells: [], done: [] };
+  const without = list => {            // the model minus those parts
+    if (!list.length) return { idx: scene.idx, owner: scene.owner };
+    const keep = [...Array(scene.idx.length / 3).keys()].filter(t => !list.some(k => t * 3 >= spans[k][0] && t * 3 < spans[k][1]));
+    return { idx: Uint32Array.from({ length: keep.length * 3 }, (_, i) => scene.idx[keep[Math.floor(i / 3)] * 3 + i % 3]), owner: scene.owner && Int8Array.from(keep, t => scene.owner[t]) };
+  };
+  const thin = rowsOf.flatMap((r, k) => r ? [k] : []);
+  let use = without(thin);
+  solid = cut(use.idx);
+  if (thin.length) {
+    wings = wingPush(rowsOf, lay, c => solid[c]);
+    if (wings.done.length < thin.length) { use = without(wings.done); solid = cut(use.idx); }
+  }
   const flags = flagCells(solid, lay.dims, scene.ground, scene.still);
   const seen = new Uint8Array(ny * nz);
   for (let c = 0; c < n; c++) if (flags[c] === SOLID) seen[Math.floor(c / nx)] = 1;
-  const near = surface(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims, flags, grip, scene.wheels, scene.owner, scene.still);
+  const near = surface(scene.pos, use.idx, lay.origin, lay.dx, lay.dims, flags, grip, scene.wheels, use.owner, scene.still);
   const frontal = seen.reduce((a, b) => a + b, 0);
-  if (!frontal) throw new Error('This model is too thin for the live view.');
+  if (!frontal && !wings.rows.length) throw new Error('This model is too thin for the live view.');
 
   // Cells the spokes sweep through. They stay air, but remember which wheel they're in
   const hubs = (scene.wheels || []).map((w, k) => ({ ...w, k, S: spokes(w) })).filter(w => w.rim > 0).slice(0, 8);
@@ -690,7 +740,7 @@ export function solidify(scene, lay, grip) {
       else if ((flags[i] & 7) === SKIN) near[(flags[i] >> 3) * 16 + 15] = k + 1;
     }
   }
-  return { flags, near, frontal, shape, hub: hubs.length > 0 };
+  return { flags, near, frontal, shape, hub: hubs.length > 0, wings: packWings(wings) };
 }
 
 export class Live {
@@ -725,7 +775,7 @@ export class Live {
     const lay = layout(scene.box, scene.ground, budget);
     this.lay = lay;
     const [nx, ny, nz] = lay.dims, n = nx * ny * nz;
-    const { flags, near, frontal, shape, hub } = solidify(scene, lay, this.grip);
+    const { flags, near, frontal, shape, hub, wings } = solidify(scene, lay, this.grip);
     this.frontal = frontal;
 
     const buf = (size, usage) => d.createBuffer({ size, usage });
@@ -734,7 +784,7 @@ export class Live {
     this.f = [buf(n * 76, S | C), buf(n * 76, S | C)];
     const flagB = buf(n * 4, S | C), vel = buf(n * 16, S);
     fill(flagB, flags);
-    this.setSkin(near);
+    this.setSkin(near); this.setWings(wings);
     // Start with the wind already blowing everywhere. Boundary cells are never
     // rewritten, so they keep feeding in clean wind from both buffers.
     const uu = 1.5 * U0 * U0, row = new Float32Array(n);
@@ -756,7 +806,7 @@ export class Live {
       const module = d.createShaderModule({ code });
       return d.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } });
     };
-    [this.step, this.field, this.move] = await Promise.all([STEP(this.grip, hub), FIELD(this.grip, hub), MOVE].map(compute));
+    [this.step, this.field, this.move, this.lift] = await Promise.all([STEP(this.grip, hub), FIELD(this.grip, hub), MOVE, LIFT()].map(compute));
     const bind = (p, list) => d.createBindGroup({ layout: p.getBindGroupLayout(0),
       entries: list.map((x, i) => ({ binding: i, resource: x.buffer ? x : { buffer: x } })) });
     const [A, B] = this.f;
@@ -768,6 +818,7 @@ export class Live {
     this.link = () => {
       this.stepG = [[A, B], [B, A]].map(ab => Array.from({ length: hub ? TURNS : 1 }, (_, k) => bind(this.step, [...ab, flagB, this.params, this.skin, ...at(k)])));
       this.fieldG = [A, B].map(x => bind(this.field, [x, vel, flagB, this.params, this.force, this.skin, ...at(TURNS)]));
+      this.liftG = [A, B].map(x => bind(this.lift, [x, this.rowB, this.nearB, this.params]));
     };
     this.link();
     this.moveG = bind(this.move, [this.parts, vel, flagB, this.params, this.score]);
@@ -778,9 +829,37 @@ export class Live {
 
   setSkin(near) {
     const old = this.skin, d = this.device;
-    this.skin = d.createBuffer({ size: Math.max(16, near.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.skin = d.createBuffer({ size: Math.max(64, near.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     d.queue.writeBuffer(this.skin, 0, near);
     if (old) d.queue.onSubmittedWorkDone().then(() => old.destroy()).catch(() => {});
+  }
+  setWings(w) {
+    const d = this.device, old = [this.rowB, this.nearB], U = GPUBufferUsage;
+    [this.rowB, this.nearB] = [w.rows, w.cells].map(x => { const b = d.createBuffer({ size: x.byteLength, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC }); d.queue.writeBuffer(b, 0, x); return b; });
+    this.rowN = w.count; this.rowPart = w.part; this.push = null;
+    if (old[0]) d.queue.onSubmittedWorkDone().then(() => old.forEach(b => b.destroy())).catch(() => {});
+  }
+  /** Which way each wing is being pushed: up is positive, as a share of the wind's own push on its area. Follows a running average.
+   *  Answers [{ part, lift }], part being its place in scene.spans. */
+  async wings() {
+    const d = this.device, from = this.rowB, n = this.rowN, part = this.rowPart;
+    if (!n || this.dead || this.asking) return this.push || [];
+    this.asking = true;
+    const b = d.createBuffer({ size: from.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    try {
+      const e = d.createCommandEncoder();
+      e.copyBufferToBuffer(from, 0, b, 0, from.size); d.queue.submit([e.finish()]);
+      await b.mapAsync(GPUMapMode.READ);
+      const f = new Float32Array(b.getMappedRange()), sum = new Map();
+      for (let i = 0; i < n; i++) {
+        const s = sum.get(part[i]) || [0, 0];
+        s[0] += f[i * 8 + 6]; s[1] += f[i * 8 + 2]; sum.set(part[i], s);
+      }
+      if (from !== this.rowB) return [];              // changed meanwhile
+      const now = [...sum].map(([k, [z, area]]) => ({ part: k, lift: z / (0.5 * U0 * U0 * area) }));
+      this.push = this.push ? now.map((x, i) => ({ part: x.part, lift: 0.85 * this.push[i].lift + 0.15 * x.lift })) : now;
+      return this.push;
+    } catch { return []; } finally { this.asking = false; b.destroy(); }
   }
   /** Where particles start, a window a bit larger than the model's outline, and where to look at what they lost: just behind it. */
   aim(b) {
@@ -810,7 +889,7 @@ export class Live {
     });
     if (!r || this.dead || job !== this.job) return true;            // moved again meanwhile
     this.device.queue.writeBuffer(this.flagB, 0, r.flags);
-    this.setSkin(r.near);
+    this.setSkin(r.near); this.setWings(r.wings);
     this.link();
     this.scene = scene; this.frontal = r.frontal; this.aim(scene.box);
     this.sum = [0, 0]; this.avg = null; this.samples = 0; this.since = this.time;
@@ -918,11 +997,12 @@ export class Live {
     }
     const wg = [Math.ceil(nx / 8), Math.ceil(ny / 8), Math.ceil(nz / 4)];
     const c = enc.beginComputePass();
-    c.setPipeline(this.step);
     for (let i = 0; i < steps; i++) {
+      c.setPipeline(this.step);
       c.setBindGroup(0, this.stepG[this.side][this.turn ? i % TURNS : 0]);
       c.dispatchWorkgroups(...wg);
       this.side ^= 1;
+      if (this.rowN) { c.setPipeline(this.lift); c.setBindGroup(0, this.liftG[this.side]); c.dispatchWorkgroups(this.rowN); }
     }
     c.setPipeline(this.field); c.setBindGroup(0, this.fieldG[this.side]); c.dispatchWorkgroups(...wg);
     c.setPipeline(this.move); c.setBindGroup(0, this.moveG); c.dispatchWorkgroups(Math.ceil(this.count / 64));

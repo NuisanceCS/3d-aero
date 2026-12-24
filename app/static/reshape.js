@@ -7,8 +7,8 @@ onmessage = e => {
     const { job, scene, lay, grip } = next;
     next = null;
     try {
-      const { flags, near, frontal } = solidify(scene, lay, grip);
-      postMessage({ job, flags, near, frontal }, [flags.buffer, near.buffer]);
+      const { flags, near, frontal, wings } = solidify(scene, lay, grip);
+      postMessage({ job, flags, near, frontal, wings }, [flags.buffer, near.buffer]);
     } catch (err) { postMessage({ job, error: err.message }); }
   });
   next = e.data;

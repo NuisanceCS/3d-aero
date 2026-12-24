@@ -199,7 +199,7 @@ const airKey = () => JSON.stringify(partsOn().map(p => spec(p, { on: 0 })));
 async function refreshParts(done = true) {
   if (!live && !starting) return preview(false);
   const on = partsOn(), flat = V.setParts(on.map(p => spec(p)));
-  V.onParts(on.length ? movePart : null);
+  V.onParts(on.length ? movePart : null, pickPart);
   syncPart(); focusNote();
   if (!live) return;                    // startLive looks again when it's ready
   live.showParts(flat);
@@ -235,6 +235,7 @@ function syncPart() {
   const p = chosen();
   $('partOpts').hidden = !p || !!shown || arranging;
   $('focusRow').hidden = parts.some(ready);
+  $('partPick').hidden = !!p || !!shown || arranging || !parts.some(ready);
   if (!p) return;
   const mm = x => Math.round(x * 1000), put = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; }, [L] = carSize();
   put('ptZ', mm(heightOf(p))); put('ptX', mm(p.x < 0 ? p.x + L / 2 : L / 2 - p.x)); put('ptY', mm(p.y)); put('ptA', +p.angle.toFixed(1));
@@ -254,6 +255,8 @@ $('ptM').onchange = () => { const p = chosen(); p.mirror = $('ptM').checked; if 
 for (const [id, q] of [['ptSpin', [[0, -1, 0], [1, 0, 0], [0, 0, 1]]], ['ptRoll', [[1, 0, 0], [0, 0, -1], [0, 1, 0]]], ['ptTip', [[0, 0, -1], [0, 1, 0], [1, 0, 0]]]])
   $(id).onclick = () => { const p = chosen(); p.rot = mul(q, p.rot); partChanged(); };
 $('ptTail').onclick = () => { toTail(chosen()); partChanged(); };
+/** A part clicked in the view, or null for a click beside it. */
+function pickPart(id) { sel = id; showSetup(); drawPartList(); }
 /** A part dragged in the view, see PartDrag. */
 function movePart(id, start, by) {
   const p = parts.find(q => q.id === id);
@@ -341,7 +344,7 @@ function preview(refit) {
   const on = partsOn().map(p => spec(p)), p = on.length && chosen(), many = p ? spots() : [];
   const ghosts = many.length > 1 && many.length <= 30 ? many.filter(q => q.x !== p.x || q.z !== p.z || q.angle !== p.angle).map(q => spec(q, { ghost: true })) : [];
   V.showModel({ rot: rotation(!arranging), base: rotation(false), scale, onGround: grounded(), gap: n('gap') / 1000, wheel: arranging ? null : wheelSpec(), parts: [...on, ...ghosts] }, refit);
-  V.onParts(on.length ? movePart : null);
+  V.onParts(on.length ? movePart : null, pickPart);
   syncPart();
   V.onWheels(arranging || !wheels ? null : moveWheels);
   if (focus && !arranging && !on.length) V.showFocus(focus, moveFocus);
@@ -804,7 +807,7 @@ function stopLive() {
 const APART = { parts: 0, focus: 0, speed: 0, speedUnit: 0, lenUnit: 0, wing: 0 };
 async function startLive() {
   if (starting) return;
-  let began;
+  let began, trouble;
   if (!supported()) return notice('Play needs an up-to-date Edge or Chrome with graphics acceleration on.', 'bad');
   setArranging(false);
   runId = null;
@@ -831,20 +834,28 @@ async function startLive() {
     liveTimer = setInterval(readout, 300);
   } catch (e) {
     $('live3d').hidden = true;
-    notice(e.message, 'bad');
+    trouble = e.message;
   }
   starting = false; liveButtons(); render();
+  if (trouble) notice(trouble, 'bad');           // after render, which has a notice of its own
   if (!live) return;
   // Changed while it was getting ready?
   if (JSON.stringify({ ...setupNow(), ...APART }) !== began) { stopLive(); startLive(); } else refreshParts();
 }
+let wingSays = [];           // which way each wing is being pushed right now
 function readout() {
   if (!live) return;
+  const sim = live;
+  sim.wings().then(list => { if (sim === live) wingSays = list.map(w => ({ id: sim.scene.ids?.[w.part], lift: w.lift })); });
   const v = speedMs(), slow = live.slowdown(v), dl = $('roStats');
   dl.replaceChildren();
   const row = (a, b) => dl.append(el('dt', { textContent: a }), el('dd', { textContent: b }));
   row('Wind', `${fmt(n('speed'))} ${$('speedUnit').selectedOptions[0].text}`);
   if (slow) row('Slow motion', slow > 1.5 ? `${fmt(slow, 2)}× slower` : 'real time');
+  for (const id of new Set(wingSays.map(w => w.id))) {
+    const m = partModel(id), lift = Math.max(...wingSays.filter(w => w.id === id).map(w => w.lift)), low = Math.min(...wingSays.filter(w => w.id === id).map(w => w.lift));
+    if (m && live.formed) row(m.name, low < -0.08 ? 'pushes down ↓' : lift > 0.08 ? 'lifts up ↑' : 'hardly pushes');
+  }
   $('roMsg').textContent = live.formed ? 'Live view is for seeing the flow. For numbers, press Measure drag.' : live.since ? 'The air is settling around the change.' : 'The flow is still forming.';
 }
 $('play').onclick = () => { if (!live) startLive(); else { live.running = !live.running; liveButtons(); } };

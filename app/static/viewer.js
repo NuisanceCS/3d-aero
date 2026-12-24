@@ -356,7 +356,7 @@ const wheelDrag = new WheelDrag({ host: canvas.parentElement, canvas, camera, co
 /** Let wheels be dragged. fn gets (start, axle, metres along the car, metres inwards) and answers what to say about it. */
 export const onWheels = fn => { wheelDrag.moved = fn; };
 /** Let parts be dragged, see PartDrag. */
-export const onParts = fn => { partDrag.moved = fn; };
+export const onParts = (fn, pick) => { partDrag.moved = fn; if (pick) partDrag.pick = pick; };
 export const dragging = () => !!wheelDrag.drag || !!partDrag.drag;
 
 // ---- separate parts, such as a wing
@@ -420,7 +420,7 @@ function drawParts(list) {
       stage.add(m); m.updateMatrixWorld(true);
       return m;
     });
-    partsShown.push({ id: p.id, ghost: p.ghost, meshes });
+    partsShown.push({ id: p.id, ghost: p.ghost, picked: p.on, meshes });
   }
 }
 /** parts: see placeParts. ghost: only a see-through picture. on: the one picked. base: how the model is turned before any nose-up or side wind. */
@@ -520,16 +520,17 @@ export function liveScene() {
   }
   const box = placed.box.clone();
   let sealed = model.sealed;
-  const partsFrom = idx.length;
+  const partsFrom = idx.length, spans = [], ids = [];
   for (const q of placed.parts || []) {
     const p = partMesh.get(q.key), m = partMatrix(q), nv = all.length / 3, P = new Float32Array(all.length + p.pos.length), I = new Uint32Array(idx.length + p.idx.length);
     P.set(all); I.set(idx);
     for (let i = 0; i < p.pos.length; i += 3) box.expandByPoint(v.fromArray(p.pos, i).applyMatrix4(m).toArray(P, all.length + i) && v);
     for (let i = 0; i < p.idx.length; i += 3) for (let k = 0; k < 3; k++) I[idx.length + i + k] = p.idx[i + (q.flip ? 2 - k : k)] + nv;
     if (owner) { const o = new Int8Array(I.length / 3).fill(-1); o.set(owner); owner = o; }
+    spans.push([idx.length, I.length]); ids.push(q.id);
     all = P; idx = I; sealed = sealed && p.sealed;
   }
-  return { pos: all, idx, partsFrom, sealed, ground: placed.ground, wheels: wheelList(), own: wheels?.own, owner,
+  return { pos: all, idx, partsFrom, spans, ids, sealed, ground: placed.ground, wheels: wheelList(), own: wheels?.own, owner,
     box: { min: box.min.toArray(), max: box.max.toArray() } };
 }
 export function setLive(sim, speed) { live = sim; if (speed) liveSpeed = speed; }
@@ -694,6 +695,7 @@ renderer.setAnimationLoop(t => {
     live.calm = calm;
     live.tick(camera, liveSpeed(), dark.matches ? { bg: rgb('#101113'), model: rgb('#b4bac0') }
       : { bg: rgb('#f3f4f5'), model: rgb('#c9ced3') }, dt);
+    partDrag.frame();
     return;
   }
   if (particles) drift(t / 1000);
