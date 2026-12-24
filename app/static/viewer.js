@@ -45,12 +45,13 @@ function buildRamp() {
 }
 buildRamp();
 
-function paint(values, lo, mid, hi) {
+/** flip: high values blue, low ones red. */
+function paint(values, lo, mid, hi, flip) {
   const out = new Float32Array(values.length * 3);
   for (let i = 0; i < values.length; i++) {
     const v = values[i];
     const t = v < mid ? 0.5 * (v - lo) / (mid - lo) : 0.5 + 0.5 * (v - mid) / (hi - mid);
-    const k = Math.max(0, Math.min(255, Math.round(t * 255))) * 3;
+    const k = Math.max(0, Math.min(255, Math.round((flip ? 1 - t : t) * 255))) * 3;
     out[i * 3] = ramp[k]; out[i * 3 + 1] = ramp[k + 1]; out[i * 3 + 2] = ramp[k + 2];
   }
   return out;
@@ -134,7 +135,7 @@ export function fit(mode) {
   const c = focus.getCenter(new THREE.Vector3()), r = focus.getSize(new THREE.Vector3()).length() / 2;
   const d = r / Math.sin(camera.fov * Math.PI / 360) * (camera.aspect < 1.2 ? 1.35 : 1.08);
   const dir = mode === 'side' ? new THREE.Vector3(0, -1, 0.02) : mode === 'top' ? new THREE.Vector3(-0.001, -0.02, 1)
-    : new THREE.Vector3(-0.72, -0.8, 0.45);
+    : new THREE.Vector3(mode === 'drag' ? 0.72 : -0.72, -0.8, 0.45);        // drag: from behind, where most suction is
   controls.target.copy(c);
   camera.position.copy(c).addScaledVector(dir.normalize(), d);
   camera.near = r / 100; camera.far = r * 60;
@@ -228,6 +229,7 @@ function drawWheels() {
 const wheelDrag = new WheelDrag({ host: canvas.parentElement, canvas, camera, controls, wheels: () => live ? null : wheels?.list, body: () => body });
 /** Let wheels be dragged. fn gets (start, axle, metres along the car, metres inwards) and answers what to say about it. */
 export const onWheels = fn => { wheelDrag.moved = fn; };
+export const dragging = () => !!wheelDrag.drag;
 export function showModel({ rot, scale, onGround, gap, wheel }, refit) {
   clear();
   const m = measure(rot);
@@ -324,7 +326,7 @@ let particles = null;
 function airflow(d) {
   const { line_pos: P, line_u: U, line_start: S } = d;
   if (!P) return;
-  const cols = paint(U, 0.3, 1, 1.5), parts = [[[], []], [[], []]];
+  const cols = paint(U, 0.3, 1, 1.5, true), parts = [[[], []], [[], []]];
   for (let l = 0; l + 1 < S.length; l++) for (let i = S[l]; i + 1 < S[l + 1]; i++) {
     const [seg, sc] = parts[+(undisturbed(U[i]) && undisturbed(U[i + 1]))];
     seg.push(P[i * 3], P[i * 3 + 1], P[i * 3 + 2], P[i * 3 + 3], P[i * 3 + 4], P[i * 3 + 5]);
@@ -380,16 +382,38 @@ function drift(t) {
   attr.needsUpdate = true;
 }
 
+/** How hard each spot holds the model back: its pressure, times how squarely it faces along the wind. */
+function holding(cp, normals) {       // the solver's faces point into the model
+  return cp.map((p, i) => p * normals[i * 3]);
+}
+/** The air left slowed down behind the model, on the middle slice, in the colours of the live wind. */
+function wake(d, box) {
+  const P = d.side_pos, U = d.side_u, c = new Float32Array(U.length * 4), a = new THREE.Color(), hi = new THREE.Color();
+  hi.setRGB(0.93, 0.27, 0.25, THREE.SRGBColorSpace);
+  const s = THREE.MathUtils.smoothstep, from = (box.min.x + box.max.x) / 2;
+  for (let i = 0; i < U.length; i++) {
+    const lost = Math.max(0, 1 - U[i] * U[i]);
+    a.setRGB(0.95, 0.65, 0.2, THREE.SRGBColorSpace).lerp(hi, s(lost, 0.35, 0.9));
+    c.set([a.r, a.g, a.b, 0.7 * s(lost, 0.12, 0.7) * s(P[i * 3], from, box.max.x)], i * 4);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(P, 3));
+  g.setIndex(new THREE.BufferAttribute(d.side_idx, 1));
+  g.setAttribute('color', new THREE.BufferAttribute(c, 4));
+  stage.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide })));
+}
 export function showResult(d, mode, onGround, refit) {
   clear();
+  wheelDrag.moved = null;            // these wheels are part of the picture, not something to grab
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(d.body_pos, 3));
   g.setIndex(new THREE.BufferAttribute(d.body_idx, 1));
   g.computeVertexNormals();
   g.computeBoundingBox();
   const mat = grey();
-  if (mode === 'pressure') {
-    g.setAttribute('color', new THREE.BufferAttribute(paint(d.body_cp, -1.5, 0, 1), 3));
+  if (mode === 'pressure' || mode === 'drag') {
+    const v = mode === 'drag' ? holding(d.body_cp, g.attributes.normal.array) : d.body_cp, top = mode === 'drag' ? 0.5 : 0.8;
+    g.setAttribute('color', new THREE.BufferAttribute(paint(v, -top, 0, top), 3));
     mat.vertexColors = true;
     mat.color.set('#ffffff');
   }
@@ -401,14 +425,16 @@ export function showResult(d, mode, onGround, refit) {
     const s = new THREE.BufferGeometry();
     s.setAttribute('position', new THREE.BufferAttribute(d[mode + '_pos'], 3));
     s.setIndex(new THREE.BufferAttribute(d[mode + '_idx'], 1));
-    s.setAttribute('color', new THREE.BufferAttribute(paint(d[mode + '_u'], 0, 1, 1.6), 3));
+    s.setAttribute('color', new THREE.BufferAttribute(paint(d[mode + '_u'], 0, 1, 1.6, true), 3));
     stage.add(new THREE.Mesh(s, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide })));
   }
-  if (mode === 'pressure') windArrow(box);
+  if (mode === 'pressure' || mode === 'drag') windArrow(box);
+  if (mode === 'drag' && d.side_pos) wake(d, box);
   focus = box.clone();
   const L = box.max.x - box.min.x;
-  focus.min.x -= L * 0.3;
-  if (mode !== 'pressure') focus.max.x += L * 0.6;
+  if (mode === 'drag') focus.max.x += L * 0.25;
+  else focus.min.x -= L * 0.3;
+  if (mode !== 'pressure' && mode !== 'drag') focus.max.x += L * 0.6;
   if (refit) fit(mode);
 }
 

@@ -139,8 +139,9 @@
     <canvas id="view" aria-label="3D view"></canvas>
     <canvas id="live3d" aria-hidden="true" hidden></canvas>
     <div id="viewbar">
+      <button id="back" hidden></button>
       <div class="seg" id="modes" role="group" aria-label="View" hidden>
-        <button data-v="pressure">Pressure</button><button data-v="lines">Airflow</button>
+        <button data-v="drag">Drag</button><button data-v="pressure">Pressure</button><button data-v="lines">Airflow</button>
         <button data-v="side">Side slice</button><button data-v="top">Top slice</button>
       </div>
       <button id="play" class="play" hidden>▶ Play wind</button>
@@ -150,6 +151,7 @@
     <div id="readout" hidden aria-live="off"><p id="roMsg"></p><dl id="roStats"></dl></div>
     <div id="legend" hidden><span id="legTitle"></span><canvas id="legBar" width="220" height="10"></canvas>
       <div><span id="legLo"></span><span id="legMid"></span><span id="legHi"></span></div>
+      <p id="legNote" hidden>The haze behind is air the model has slowed down.</p>
       <label id="calmRow">Undisturbed air<input id="calm" type="range" min="0" max="100" value="30" aria-label="How visible undisturbed air is"></label>
       <label id="countRow"><span>Particles</span><b id="countText"></b><input id="count" type="range" min="5000" max="200000" step="5000" value="40000" aria-label="Number of particles"></label></div>
     <div id="empty"><h2>Add a model to start</h2><p>Drop a 3D file anywhere in this window.</p></div>

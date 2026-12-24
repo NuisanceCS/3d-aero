@@ -24,7 +24,8 @@ const fmt = (x, d = 3) => {
 const pct = x => (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x * 100).toFixed(1) + '%';
 
 let state = { models: [], runs: [] };
-let modelId = null, modelVer = null, runId = null, viewMode = 'pressure', shown = null;
+let modelId = null, modelVer = null, runId = null, viewMode = 'drag', shown = null;
+let last = localStorage.getItem('last-result');        // the result to go back to
 let kind = 'car', quality = 'quick', scale = 0.001, base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
 let picked = new Set(), metric = 'drag', nameTouched = false;
 const cache = new Map();
@@ -84,11 +85,15 @@ function wheelTrouble() {
   if (wheelMode === 'add' && (d > 2.02 * wheels.arch || d < 1.45 * wheels.arch)) return d > 2 * wheels.arch ? ' This tire is too big for the arches.' : ' This tire is small for the arches. If no size fits, check the car\'s size below.';
   return '';
 }
+function wheelHint() {
+  $('whHint').textContent = shown || live ? 'Go back to setup to drag the wheels.'
+    : `Drag a ${wheelMode === 'own' ? 'ring' : 'wheel'} to move it. The other side always matches.`;
+}
 function syncWheels() {
   if (!wheels) return;
   const own = wheelMode === 'own', mm = x => Math.round(x * 1000), put = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; };
   $('tyreOpts').hidden = $('whIn').hidden = own; $('ownOpts').hidden = !own;
-  $('whHint').textContent = `Drag a ${own ? 'ring' : 'wheel'} to move it. The other side always matches.`;
+  wheelHint();
   $('whFit').textContent = own ? 'Find the wheels again' : 'Center in the arches';
   put('whB', mm(wheels.rear - wheels.front)); put('whI', mm(wheels.inset));
   $('wheelNote').textContent = WHEEL[wheelMode] + wheelTrouble();
@@ -142,6 +147,7 @@ function preview(refit) {
   V.showModel({ rot: rotation(!arranging), scale, onGround: grounded(), gap: n('gap') / 1000, wheel: arranging ? null : wheelSpec() }, refit);
   V.onWheels(arranging || !wheels ? null : moveWheels);
   $('modes').hidden = $('legend').hidden = true;
+  backButton();
 }
 function suggestName() {
   if (nameTouched || !modelId) return;
@@ -415,7 +421,7 @@ async function selectRun(id, refit = true) {
       }
       if (runId !== id) return;
       stopLive();
-      shown = id;
+      shown = id; remind(id);
       V.showResult(cache.get(id), viewMode, r.params.ground, refit);
       legend();
     } catch (e) { notice(e.message, 'bad'); }
@@ -424,8 +430,23 @@ async function selectRun(id, refit = true) {
 }
 $('modes').onclick = e => {
   if (!e.target.dataset.v) return;
+  const flat = v => v === 'side' || v === 'top', turn = flat(viewMode) || flat(e.target.dataset.v);
   viewMode = e.target.dataset.v;
-  if (shown) selectRun(shown);
+  if (shown) selectRun(shown, turn);       // slices need their own angle, the rest keep yours
+};
+/** Remember which result the back button leads to. */
+function remind(id) { last = id; localStorage.setItem('last-result', id); }
+/** From a result back to the setup, or from the setup back to the last result. */
+function backButton() {
+  const r = state.runs.find(x => x.id === last && x.status === 'done');
+  $('back').hidden = arranging || (shown ? !modelId || modelVer == null : !r);
+  $('back').textContent = shown ? '← Back to setup' : '← Back to result';
+  $('back').title = shown ? '' : r?.name || '';
+  if (wheels) wheelHint();
+}
+$('back').onclick = () => {
+  if (!shown) return void selectRun(last);
+  runId = null; preview(true); render();
 };
 $('fit').onclick = () => V.fit(shown ? viewMode : undefined);
 function legend() {
@@ -433,11 +454,12 @@ function legend() {
   press('modes', viewMode);
   $('calmRow').hidden = viewMode !== 'lines'; $('countRow').hidden = true;
   V.drawLegend($('legBar'));
-  const p = viewMode === 'pressure';
-  $('legTitle').textContent = p ? 'Air pressure on the surface' : 'Air speed, compared with the wind';
-  $('legLo').textContent = p ? 'Suction' : viewMode === 'lines' ? 'Slower' : 'Still';
-  $('legMid').textContent = p ? 'Neutral' : 'Same';
-  $('legHi').textContent = p ? 'Push' : 'Faster';
+  const p = viewMode === 'pressure', d = viewMode === 'drag';
+  $('legNote').hidden = !d;
+  $('legTitle').textContent = d ? 'Where the drag comes from' : p ? 'Air pressure on the surface' : 'Air speed, compared with the wind';
+  $('legLo').textContent = d ? 'Pulls forward' : p ? 'Suction' : 'Faster';
+  $('legMid').textContent = d ? 'None' : p ? 'Neutral' : 'Same';
+  $('legHi').textContent = d ? 'Holds back' : p ? 'Push' : viewMode === 'lines' ? 'Slower' : 'Still';
 }
 V.onTheme(() => { if (shown) selectRun(shown, false); else preview(false); });
 
@@ -449,6 +471,7 @@ function liveButtons() {
   $('play').disabled = starting;
   $('play').textContent = starting ? 'Starting…' : !on ? '▶ Play wind' : live.running ? '❚❚ Pause' : '▶ Play';
   $('replay').hidden = $('leave').hidden = $('readout').hidden = !on;
+  backButton();
 }
 function stopLive() {
   clearInterval(liveTimer);
@@ -477,7 +500,7 @@ async function startLive() {
       onLost: () => { stopLive(); notice('The graphics card stopped the live wind. Press Play to try again.', 'bad'); } });
     live.running = true;
     V.setLive(live, speedMs);
-    $('modes').hidden = true; $('legend').hidden = $('calmRow').hidden = $('countRow').hidden = false;
+    $('modes').hidden = true; $('legend').hidden = $('calmRow').hidden = $('countRow').hidden = false; $('legNote').hidden = true;
     $('legTitle').textContent = 'Energy the air has lost to drag';
     $('legLo').textContent = 'None'; $('legMid').textContent = 'Half'; $('legHi').textContent = 'All';
     const g = $('legBar').getContext('2d'), k = g.createLinearGradient(0, 0, $('legBar').width, 0);
@@ -696,7 +719,10 @@ async function poll() {
     render();
     loadModel();
     for (const r of state.runs) {
-      if (r.status === 'done' && was[r.id] && was[r.id] !== 'done' && (runId === r.id || !runId)) selectRun(r.id);
+      if (r.status === 'done' && was[r.id] && was[r.id] !== 'done' && (runId === r.id || !runId)) {
+        // Don't pull the view away from something being done in it: the back button leads there
+        if (live || starting || arranging || V.dragging()) { remind(r.id); backButton(); } else selectRun(r.id);
+      }
       was[r.id] = r.status;
     }
   } catch { notice('The app has stopped. Start it again with "Air Drag".', 'bad'); }

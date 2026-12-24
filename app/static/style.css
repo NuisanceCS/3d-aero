@@ -95,6 +95,7 @@ main { min-width: 0; height: 100vh; }
 #view { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
 #viewbar { position: absolute; top: 14px; left: 14px; right: 14px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 #viewbar #fit { margin-left: auto; }
+#viewbar > button { padding-left: 9px; padding-right: 9px; }
 #live3d { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
 .play { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 650; }
 .play:hover { background: var(--accent); filter: brightness(1.08); }
@@ -102,6 +103,7 @@ main { min-width: 0; height: 100vh; }
 #readout p { margin: 0 0 6px; } #readout p:empty { display: none; }
 #legend { position: absolute; left: 14px; bottom: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 12px; width: 246px; }
 #legBar { width: 100%; height: 10px; display: block; border-radius: 3px; margin: 5px 0 3px; }
+#legend p { margin: 6px 0 0; color: var(--ink2); }
 #legend div { display: flex; justify-content: space-between; color: var(--ink2); }
 #calmRow, #countRow { display: block; margin-top: 8px; }
 #calmRow { padding-top: 7px; border-top: 1px solid var(--line); }

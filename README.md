@@ -10,7 +10,7 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
 4. Check the size and set the wind speed.
 5. Set the air density if you want something other than sea level. Thinner air means less drag.
 6. Press **Play wind** to watch the air flow around the model live. Particles turn orange and red as the air loses energy, which is where drag comes from. The **Undisturbed air** slider fades out air the model isn't affecting. A few scout particles go first, then most of the rest are sent where the scouts lost energy, so the crowd shows where the drag is, not where there's more air. The **Particles** slider sets how many there are.
-7. Press **Measure drag** to get the numbers. This takes a few minutes.
+7. Press **Measure drag** to get the numbers. This takes a few minutes. **Drag** shows where it comes from: red spots hold the model back, by being pushed at the front or sucked at the rear, and blue spots pull it forward. The haze behind is slowed air. Slowed air is orange or red in every view. **Back to setup** and **Back to result** switch between the two.
 8. Tick two or more tests to compare them.
 
 ## Good to know
