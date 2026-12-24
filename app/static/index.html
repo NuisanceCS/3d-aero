@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Air Drag</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M1 5h9a2 2 0 1 0-2-2M1 8h12a2 2 0 1 1-2 2M1 11h6a2 2 0 1 1-2 2' fill='none' stroke='%23257de0' stroke-width='1.6' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="/style.css">
+<script type="importmap">{"imports":{"three":"/vendor/three.module.js"}}</script>
+</head>
+<body>
+<aside id="setup" aria-label="Test setup">
+  <h1>Air Drag</h1>
+
+  <section>
+    <h2>Model</h2>
+    <button id="pick" class="drop">
+      <b>Add a 3D model</b>
+      <span>Drop a file here or click to choose<br>STL, OBJ, STEP, 3MF, GLB, PLY</span>
+    </button>
+    <label class="check"><input type="checkbox" id="autoFill"> Fill openings when adding a model</label>
+    <input id="file" type="file" hidden accept=".stl,.obj,.ply,.glb,.gltf,.3mf,.off,.step,.stp">
+    <p class="samples">No model yet? Try the <button class="link" data-sample="Simple car">simple car</button>
+      or the <button class="link" data-sample="Simple plane">simple plane</button>.</p>
+    <ul id="models" class="list"></ul>
+    <p id="notice" class="note" role="status"></p>
+    <details id="repair" hidden>
+      <summary>Fix this model</summary>
+      <label class="check"><input type="checkbox" id="fxFill"> Fill openings, keep the surface as it is</label>
+      <label class="check"><input type="checkbox" id="fxFloor"> Add a flat underside</label>
+      <label class="check"><input type="checkbox" id="fxWrap"> Rebuild as one sealed shape (blurs fine detail)</label>
+      <div id="fxMore" hidden>
+        <label class="check"><input type="checkbox" id="fxStrong"> Close large openings, like a missing roof</label>
+        <label class="check"><input type="checkbox" id="fxDetail"> Finer rebuild (slower)</label>
+      </div>
+      <button id="fxGo">Apply fixes</button>
+    </details>
+  </section>
+
+  <div id="after" hidden>
+  <section>
+    <h2>Type</h2>
+    <div class="seg" id="kind" role="group" aria-label="Type">
+      <button data-v="car">Car</button><button data-v="plane">Plane</button><button data-v="other">Other</button>
+    </div>
+    <p id="kindNote" class="hint"></p>
+  </section>
+
+  <section>
+    <h2>Position</h2>
+    <button id="position" class="wide" aria-pressed="false">Position model</button>
+    <label class="field"><span id="pitchName">Nose up</span>
+      <span class="unit"><input id="pitch" type="number" step="0.5" min="-90" max="90" value="0"><i>°</i></span></label>
+    <input id="pitchSlide" type="range" min="-20" max="20" step="0.5" value="0" aria-label="Nose up angle">
+    <label class="field"><span>Side wind</span>
+      <span class="unit"><input id="yaw" type="number" step="1" min="-180" max="180" value="0"><i>°</i></span></label>
+    <input id="yawSlide" type="range" min="-45" max="45" step="1" value="0" aria-label="Side wind angle">
+  </section>
+
+  <section>
+    <h2>Size</h2>
+    <label class="field"><span>Length</span>
+      <span class="unit pair"><input id="len" type="number" step="any" min="0">
+      <select id="lenUnit" aria-label="Length unit"><option value="1">m</option><option value="0.01">cm</option><option value="0.001">mm</option>
+        <option value="0.3048">ft</option><option value="0.0254">in</option></select></span></label>
+    <label class="field"><span>File was drawn in</span>
+      <select id="unit"><option value="0.001">mm</option><option value="0.01">cm</option><option value="0.0254">inches</option>
+        <option value="0.3048">feet</option><option value="1">metres</option><option value="custom">Custom</option></select></label>
+    <p id="dims" class="hint"></p>
+  </section>
+
+  <section>
+    <h2>Wind</h2>
+    <label class="field"><span>Speed</span>
+      <span class="unit pair"><input id="speed" type="number" step="1" min="0" value="60">
+      <select id="speedUnit" aria-label="Speed unit"><option value="0.44704">mph</option><option value="0.2777778">km/h</option>
+        <option value="0.514444">knots</option><option value="1">m/s</option></select></span></label>
+    <label class="field"><span>Air</span>
+      <select id="air" class="mid"><option value="1.225">Sea level, 15 °C</option><option value="1.341">Cold day, −10 °C</option>
+        <option value="1.146">Hot day, 35 °C</option><option value="1.048">1,600 m (5,250 ft)</option><option value="0.909">3,000 m (9,800 ft)</option>
+        <option value="0.413">10,000 m (33,000 ft)</option><option value="custom">Custom</option></select></label>
+    <label class="field"><span>Air density</span>
+      <span class="unit pair"><input id="rho" type="number" step="0.01" min="0.05" max="10" value="1.225"><i class="kg">kg/m³</i></span></label>
+    <div id="groundOpts">
+      <label class="field"><span>Gap under model</span>
+        <span class="unit"><input id="gap" type="number" step="any" min="0" value="0"><i>mm</i></span></label>
+      <label class="check"><input type="checkbox" id="moving" checked> Road moves with the air, like real driving</label>
+    </div>
+    <label class="field" id="wingRow"><span>Wing area</span>
+      <span class="unit"><input id="wing" type="number" step="any" min="0" placeholder="auto"><i>m²</i></span></label>
+  </section>
+
+  <section>
+    <h2>Quality</h2>
+    <div class="seg" id="quality" role="group" aria-label="Quality">
+      <button data-v="quick">Quick</button><button data-v="standard">Standard</button><button data-v="fine">Fine</button>
+    </div>
+    <p id="qualityNote" class="hint"></p>
+  </section>
+
+  <section class="go">
+    <label class="field stack"><span>Test name</span><input id="name" maxlength="80"></label>
+    <button id="run" class="primary">Measure drag</button>
+    <p class="hint" style="margin-top:8px">Gives you the numbers. Takes a few minutes. To just watch the air, use Play wind.</p>
+    <p id="runError" class="error" role="alert"></p>
+  </section>
+  </div>
+</aside>
+
+<main>
+  <div id="stage">
+    <canvas id="view" aria-label="3D view"></canvas>
+    <canvas id="live3d" aria-hidden="true" hidden></canvas>
+    <div id="viewbar">
+      <div class="seg" id="modes" role="group" aria-label="View" hidden>
+        <button data-v="pressure">Pressure</button><button data-v="lines">Airflow</button>
+        <button data-v="side">Side slice</button><button data-v="top">Top slice</button>
+      </div>
+      <button id="play" class="play" hidden>▶ Play wind</button>
+      <button id="replay" hidden>Restart</button><button id="leave" hidden>Close</button>
+      <button id="fit" title="Fit the model in the view">Fit view</button>
+    </div>
+    <div id="readout" hidden aria-live="off"><p id="roMsg"></p><dl id="roStats"></dl></div>
+    <div id="legend" hidden><span id="legTitle"></span><canvas id="legBar" width="220" height="10"></canvas>
+      <div><span id="legLo"></span><span id="legMid"></span><span id="legHi"></span></div>
+      <label id="calmRow">Undisturbed air<input id="calm" type="range" min="0" max="100" value="30" aria-label="How visible undisturbed air is"></label>
+      <label id="countRow"><span>Particles</span><b id="countText"></b><input id="count" type="range" min="5000" max="200000" step="5000" value="40000" aria-label="Number of particles"></label></div>
+    <div id="empty"><h2>Add a model to start</h2><p>Drop a 3D file anywhere in this window.</p></div>
+    <div id="busy" hidden role="status"><b id="busyText"></b><div class="bar"><i id="busyBar"></i></div>
+      <svg id="live" viewBox="0 0 320 90" hidden aria-label="Drag coefficient while the test runs"></svg>
+      <div class="row"><button id="finish" hidden>Finish now</button><button id="cancel">Stop</button></div></div>
+    <div id="arrange" hidden role="group" aria-label="Position the model">
+      <p id="arrHint" role="status"></p>
+      <div class="row">
+        <button id="setFront" aria-pressed="false">Set front</button><button id="setTop" aria-pressed="false">Set top</button>
+        <button id="around">Turn around</button><button id="undo">Undo</button><button id="startOver">Start over</button>
+        <button id="arrDone" class="play">Done</button>
+      </div>
+    </div>
+  </div>
+</main>
+
+<aside id="results" aria-label="Results">
+  <section id="one"><h2>Results</h2><p class="hint">Press Measure drag and the results show up here.</p></section>
+  <section id="tests"><h2>Tests</h2><p class="hint" id="testsHint"></p><ul id="runs" class="list"></ul></section>
+  <section id="compare" hidden><h2>Compare</h2><div id="cmp"></div></section>
+</aside>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

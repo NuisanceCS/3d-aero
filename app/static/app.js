@@ -1,0 +1,611 @@
+import * as V from '/viewer.js';
+import { Live, supported } from '/live.js';
+
+const $ = id => document.getElementById(id);
+const api = async (path, opt = {}) => {
+  const r = await fetch('/api/' + path, { ...opt, headers: { 'X-Air-Drag': '1', ...(opt.headers || {}) } });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'The app didn\'t answer properly.');
+  return r;
+};
+const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body || {}) }).then(r => r.json());
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+const fmt = (x, d = 3) => {
+  if (x == null || !isFinite(x)) return '–';
+  const a = Math.abs(x);
+  if (a >= 1000) return Math.round(x).toLocaleString('en-US');
+  if (a === 0) return '0';
+  return String(+x.toPrecision(d));
+};
+const pct = x => (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x * 100).toFixed(1) + '%';
+
+let state = { models: [], runs: [] };
+let modelId = null, modelVer = null, runId = null, viewMode = 'pressure', shown = null;
+let kind = 'car', quality = 'quick', scale = 0.001, base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+let picked = new Set(), metric = 'drag', nameTouched = false;
+const cache = new Map();
+
+// ---------------------------------------------------------------- set-up panel
+const mul = (a, b) => a.map(r => b[0].map((_, j) => r.reduce((s, x, k) => s + x * b[k][j], 0)));
+const rad = d => d * Math.PI / 180;
+const n = id => { const x = parseFloat($(id).value); return isFinite(x) ? x : 0; };
+function rotation(tilt = true) {
+  if (!tilt) return base;
+  const a = rad(n('pitch')), y = rad(n('yaw'));
+  const P = [[Math.cos(a), 0, Math.sin(a)], [0, 1, 0], [-Math.sin(a), 0, Math.cos(a)]];
+  const Y = [[Math.cos(y), -Math.sin(y), 0], [Math.sin(y), Math.cos(y), 0], [0, 0, 1]];
+  return mul(Y, mul(P, base));
+}
+const grounded = () => kind === 'car';
+const speedMs = () => n('speed') * parseFloat($('speedUnit').value);
+
+const KIND = {
+  car: 'Sits on a road.',
+  plane: 'Flies in open air. Drag and lift are rated against wing area.',
+  other: 'Hangs in open air with nothing around it.',
+};
+const QUAL = {
+  quick: 'A rough answer, for checking the setup.',
+  standard: 'Good for comparing designs.',
+  fine: 'For final numbers. Uses several GB of memory.',
+};
+function press(group, v) {
+  for (const b of $(group).children) b.setAttribute('aria-pressed', b.dataset.v === v);
+}
+function syncPanel() {
+  press('kind', kind); press('quality', quality);
+  $('kindNote').textContent = KIND[kind];
+  $('qualityNote').textContent = QUAL[quality];
+  $('groundOpts').hidden = !grounded();
+  $('wingRow').hidden = kind !== 'plane';
+  $('pitchName').textContent = kind === 'plane' ? 'Angle of attack' : 'Nose up';
+}
+const lenUnit = () => parseFloat($('lenUnit').value);
+function syncSize(fromLen) {
+  const s = V.measure(rotation(false)).size;
+  if (fromLen) {
+    const L = n('len') * lenUnit();
+    if (L > 0) { scale = L / s[0]; $('unit').value = 'custom'; }
+  } else $('len').value = +(s[0] * scale / lenUnit()).toPrecision(4);
+  const f = x => fmt(x * scale / lenUnit()), u = $('lenUnit').selectedOptions[0].text;
+  $('dims').textContent = `${f(s[0])} ${u} long, ${f(s[1])} ${u} wide, ${f(s[2])} ${u} tall`;
+}
+function preview(refit) {
+  if (!modelId || modelVer == null) return;
+  stopLive();
+  shown = null;
+  V.showModel({ rot: rotation(!arranging), scale, onGround: grounded(), gap: n('gap') / 1000 }, refit);
+  $('modes').hidden = $('legend').hidden = true;
+}
+function suggestName() {
+  if (nameTouched || !modelId) return;
+  const m = state.models.find(x => x.id === modelId);
+  let s = `${m?.name || 'Model'}, ${$('speed').value} ${$('speedUnit').selectedOptions[0].text}`;
+  if (n('pitch')) s += `, ${n('pitch')}°`;
+  $('name').value = s;
+}
+
+for (const g of ['kind', 'quality']) $(g).onclick = e => {
+  const v = e.target.dataset.v;
+  if (!v) return;
+  if (g === 'kind') kind = v; else quality = v;
+  syncPanel();
+  if (g === 'kind') preview(true);
+};
+// ---- positioning the model
+let arranging = false, past = [], guessed = null;
+const HINT = 'Point the nose into the wind. Drag a ring to turn the model, or click its label for a quarter turn.';
+function setArranging(on, show = true) {
+  if (on && (!modelId || modelVer == null)) return;
+  const changed = on !== arranging;
+  arranging = on;
+  if (on) { stopLive(); runId = null; if (changed) past = []; }
+  V.arrange(on, R => reposition(mul(R, base)), pickSide);
+  $('arrange').hidden = !on;
+  $('position').setAttribute('aria-pressed', on);
+  $('position').textContent = on ? 'Done positioning' : 'Position model';
+  picking(null);
+  if (!on && changed) remember();
+  if (show && changed) { preview(true); render(); }
+}
+function picking(what) {
+  V.setPick(what);
+  $('setFront').setAttribute('aria-pressed', what === 'front');
+  $('setTop').setAttribute('aria-pressed', what === 'top');
+  $('arrHint').textContent = what ? `Click the side that is the ${what} of your model. Drag to look around it first.`
+    : guessed && !guessed.sure && !past.length ? 'I couldn\'t tell which end is the front, so check it. ' + HINT : HINT;
+  $('undo').disabled = !past.length;
+}
+function reposition(next, keep = true) {
+  if (keep) past.push(base);
+  base = next;
+  picking(null);
+  syncSize(); preview(false); remember();
+}
+/** Turn the model so the picked side of the file faces the wind, or up. */
+function pickSide(what, axis, sign) {
+  const d = base.map(r => r[axis] * sign), to = what === 'front' ? [-1, 0, 0] : [0, 0, 1];
+  const c = d.reduce((s, x, k) => s + x * to[k], 0);
+  if (c > 0.9999) return picking(null);
+  if (c < -0.9999) return reposition(mul(what === 'front' ? [[-1, 0, 0], [0, -1, 0], [0, 0, 1]] : [[1, 0, 0], [0, -1, 0], [0, 0, -1]], base));
+  const [x, y, z] = [d[1] * to[2] - d[2] * to[1], d[2] * to[0] - d[0] * to[2], d[0] * to[1] - d[1] * to[0]], k = 1 / (1 + c);
+  reposition(mul([[x * x * k + c, x * y * k - z, x * z * k + y], [x * y * k + z, y * y * k + c, y * z * k - x], [x * z * k - y, y * z * k + x, z * z * k + c]], base));
+}
+$('position').onclick = () => setArranging(!arranging);
+$('arrDone').onclick = () => setArranging(false);
+for (const [id, what] of [['setFront', 'front'], ['setTop', 'top']]) $(id).onclick = () => picking($(id).getAttribute('aria-pressed') === 'true' ? null : what);
+$('around').onclick = () => reposition(mul([[-1, 0, 0], [0, -1, 0], [0, 0, 1]], base));
+$('undo').onclick = () => { if (past.length) reposition(past.pop(), false); };
+$('startOver').onclick = () => reposition((guessed ??= V.guessPosition()).rot);
+addEventListener('keydown', e => {
+  if (!arranging || e.target.matches('input, select')) return;
+  if (e.key === 'Escape') $('setFront').getAttribute('aria-pressed') === 'true' || $('setTop').getAttribute('aria-pressed') === 'true' ? picking(null) : setArranging(false);
+  if (e.key.toLowerCase() === 'z' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('undo').click(); }
+});
+
+// The slider and its number box move together
+for (const id of ['pitch', 'yaw']) {
+  $(id + 'Slide').oninput = () => { $(id).value = $(id + 'Slide').value; angles(); };
+  $(id).oninput = angles;
+}
+function angles() {
+  for (const id of ['pitch', 'yaw']) $(id + 'Slide').value = n(id);
+  if (arranging) setArranging(false); else preview(false);
+  suggestName();
+}
+$('gap').oninput = () => preview(false);
+$('air').onchange = () => { if ($('air').value === 'custom') $('rho').focus(); else $('rho').value = $('air').value; };
+$('rho').oninput = syncAir;
+function syncAir() { $('air').value = [...$('air').options].find(o => +o.value === n('rho'))?.value || 'custom'; }
+
+// How visible undisturbed air is, in the live wind and the airflow view
+$('calm').value = localStorage.getItem('calm') ?? 30;
+$('calm').oninput = () => { V.setCalm($('calm').value / 100); localStorage.setItem('calm', $('calm').value); };
+V.setCalm($('calm').value / 100);
+$('count').value = localStorage.getItem('count') ?? 40000;
+const showCount = () => { $('countText').textContent = (+$('count').value).toLocaleString('en-US'); };
+$('count').oninput = () => { live?.setCount(+$('count').value); localStorage.setItem('count', $('count').value); showCount(); };
+showCount();
+
+$('lenUnit').onchange = () => syncSize();
+for (const id of ['speed', 'speedUnit']) $(id).addEventListener('input', suggestName);
+$('unit').onchange = () => {
+  if ($('unit').value === 'custom') return $('len').focus();
+  scale = parseFloat($('unit').value); syncSize(); preview(true);
+};
+$('len').onchange = () => { syncSize(true); preview(true); };
+$('name').oninput = () => { nameTouched = $('name').value.trim() !== ''; };
+
+// Each model's setup is remembered on this PC
+const KEEP = ['pitch', 'yaw', 'gap', 'speed', 'speedUnit', 'wing', 'lenUnit', 'rho'];
+function remember() {
+  if (!modelId || modelVer == null) return;
+  const o = { kind, base, scale };
+  for (const k of KEEP) o[k] = $(k).value;
+  localStorage.setItem('setup-' + modelId, JSON.stringify(o));
+}
+function recall(id) {
+  try { return JSON.parse(localStorage.getItem('setup-' + id)); } catch { return null; }
+}
+$('setup').addEventListener('change', remember);
+$('setup').addEventListener('click', () => setTimeout(remember));
+
+// ---------------------------------------------------------------- models
+function notice(text, cls = '') { $('notice').textContent = text; $('notice').className = 'note ' + cls; }
+async function addFile(file) {
+  if (!file) return;
+  notice(`Copying ${file.name} into the app…`);
+  try {
+    const m = await (await api('models?name=' + encodeURIComponent(file.name) + ($('autoFill').checked ? '&fill=1' : ''), { method: 'POST', body: file })).json();
+    selectModel(m.id);
+    await poll();
+  } catch (e) { notice(e.message, 'bad'); }
+}
+$('pick').onclick = () => $('file').click();
+$('autoFill').checked = localStorage.getItem('autoFill') === '1';
+$('autoFill').onchange = () => localStorage.setItem('autoFill', $('autoFill').checked ? '1' : '0');
+const showFix = o => {
+  $('fxFill').checked = !!o.fill; $('fxFloor').checked = !!o.floor; $('fxWrap').checked = o.mode === 'wrap';
+  $('fxStrong').checked = !!o.strong; $('fxDetail').checked = o.res > 320; $('fxMore').hidden = !$('fxWrap').checked;
+};
+$('fxWrap').onchange = () => { $('fxMore').hidden = !$('fxWrap').checked; };
+$('file').onchange = () => { addFile($('file').files[0]); $('file').value = ''; };
+let depth = 0;
+addEventListener('dragenter', e => { e.preventDefault(); depth++; document.body.classList.add('dragging'); });
+addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; document.body.classList.remove('dragging'); } });
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault(); depth = 0; document.body.classList.remove('dragging');
+  addFile(e.dataTransfer.files[0]);
+});
+document.querySelectorAll('[data-sample]').forEach(b => b.onclick = async () => {
+  kind = b.dataset.sample.includes('plane') ? 'plane' : 'car';
+  $('speed').value = kind === 'plane' ? 120 : 60;
+  try { selectModel((await post('samples', { name: b.dataset.sample })).id); await poll(); }
+  catch (e) { notice(e.message, 'bad'); }
+});
+
+function selectModel(id) {
+  if (id !== modelId) {
+    setArranging(false, false);
+    base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]; guessed = null;
+    $('pitch').value = $('yaw').value = $('pitchSlide').value = $('yawSlide').value = 0;
+    nameTouched = false; modelVer = null;
+    showFix(state.models.find(x => x.id === id)?.options || {});
+  } else if (modelVer != null) { runId = null; preview(true); }
+  modelId = id; runId = null;
+  render();
+  loadModel();
+}
+let loading = null;
+async function loadModel() {
+  const m = state.models.find(x => x.id === modelId);
+  if (!m || m.status !== 'ready' || m.version === modelVer || loading === m.id + m.version) return;
+  loading = m.id + m.version;
+  try {
+    const buf = await (await api(`models/${m.id}/mesh`)).arrayBuffer();
+    if (m.id !== modelId) return;
+    const first = modelVer == null, kept = first && recall(m.id);
+    V.setModel(buf, m.report?.sealed !== false);
+    modelVer = m.version;
+    if (first) {
+      scale = m.report.unit;
+      if (kept) {
+        ({ kind, base, scale } = kept);
+        for (const k of KEEP) if (kept[k] != null) $(k).value = kept[k];
+        for (const k of ['pitch', 'yaw']) $(k + 'Slide').value = n(k);
+        syncAir();
+      } else {
+        guessed = V.guessPosition();
+        base = guessed.rot;
+        const [l, w, h] = V.measure(rotation(false)).size;       // wide and flat: probably a plane
+        kind = w > 0.6 * l && h < 0.45 * w ? 'plane' : 'car';
+      }
+      $('unit').value = [...$('unit').options].find(o => +o.value === scale)?.value || 'custom';
+    }
+    syncPanel(); syncSize(); suggestName(); preview(true); render();
+    if (first && !kept) setArranging(true);          // a new model: check it before anything else
+  } catch (e) { notice(e.message, 'bad'); } finally { loading = null; }
+}
+$('fxGo').onclick = async () => {
+  // "Down" on screen, translated back to the file's own axes
+  const up = base[2], axis = [0, 1, 2].reduce((a, k) => Math.abs(up[k]) > Math.abs(up[a]) ? k : a, 0);
+  try {
+    await post(`models/${modelId}/repair`, {
+      wrap: $('fxWrap').checked, fill: $('fxFill').checked, floor: $('fxFloor').checked ? [axis, Math.sign(up[axis])] : null,
+      strong: $('fxWrap').checked && $('fxStrong').checked, detail: $('fxDetail').checked });
+    runId = null;
+    await poll();
+  } catch (e) { notice(e.message, 'bad'); }
+};
+
+// ---------------------------------------------------------------- runs
+$('run').onclick = async () => {
+  $('runError').textContent = '';
+  setArranging(false);
+  const sp = speedMs();
+  if (!(sp > 0)) return void ($('runError').textContent = 'Enter a wind speed above zero.');
+  if (sp > 100) return void ($('runError').textContent =
+    'That\'s over 224 mph. Above that, air starts to compress and these results would be wrong.');
+  if (!(n('rho') >= 0.05 && n('rho') <= 10)) return void ($('runError').textContent = 'Air density has to be between 0.05 and 10 kg/m³. Normal air is 1.225.');
+  $('run').disabled = true;
+  try {
+    const r = await post('runs', {
+      model: modelId, name: $('name').value.trim(), rotation: rotation(), scale, speed: sp, density: n('rho'), kind, quality,
+      ground: grounded(), moving_ground: $('moving').checked, clearance: grounded() ? n('gap') / 1000 : 0,
+      pitch: n('pitch'), yaw: n('yaw'), wing_area: kind === 'plane' && n('wing') > 0 ? n('wing') : null });
+    runId = r.id; nameTouched = false; suggestName();
+    await poll();
+  } catch (e) { $('runError').textContent = e.message; } finally { $('run').disabled = false; }
+};
+$('cancel').onclick = () => { const r = active(); if (r) post(`runs/${r.id}/cancel`).then(poll); };
+$('finish').onclick = () => { const r = active(); if (r) { post(`runs/${r.id}/finish`); $('finish').disabled = true; } };
+const active = () => state.runs.find(r => r.status === 'running') || state.runs.find(r => r.status === 'queued');
+
+async function selectRun(id, refit = true) {
+  setArranging(false, false);
+  runId = id;
+  const r = state.runs.find(x => x.id === id);
+  if (r?.status === 'done') {
+    try {
+      if (!cache.has(id)) {
+        const b = await (await api(`runs/${id}/view`)).arrayBuffer();
+        if (cache.size > 4) cache.delete(cache.keys().next().value);
+        cache.set(id, V.unpack(b));
+      }
+      if (runId !== id) return;
+      stopLive();
+      shown = id;
+      V.showResult(cache.get(id), viewMode, r.params.ground, refit);
+      legend();
+    } catch (e) { notice(e.message, 'bad'); }
+  }
+  render();
+}
+$('modes').onclick = e => {
+  if (!e.target.dataset.v) return;
+  viewMode = e.target.dataset.v;
+  if (shown) selectRun(shown);
+};
+$('fit').onclick = () => V.fit(shown ? viewMode : undefined);
+function legend() {
+  $('modes').hidden = $('legend').hidden = false;
+  press('modes', viewMode);
+  $('calmRow').hidden = viewMode !== 'lines'; $('countRow').hidden = true;
+  V.drawLegend($('legBar'));
+  const p = viewMode === 'pressure';
+  $('legTitle').textContent = p ? 'Air pressure on the surface' : 'Air speed, compared with the wind';
+  $('legLo').textContent = p ? 'Suction' : viewMode === 'lines' ? 'Slower' : 'Still';
+  $('legMid').textContent = p ? 'Neutral' : 'Same';
+  $('legHi').textContent = p ? 'Push' : 'Faster';
+}
+V.onTheme(() => { if (shown) selectRun(shown, false); else preview(false); });
+
+// ---------------------------------------------------------------- live wind
+let live = null, starting = false, liveTimer;
+function liveButtons() {
+  const on = !!live;
+  $('play').hidden = !modelId || modelVer == null;
+  $('play').disabled = starting;
+  $('play').textContent = starting ? 'Starting…' : !on ? '▶ Play wind' : live.running ? '❚❚ Pause' : '▶ Play';
+  $('replay').hidden = $('leave').hidden = $('readout').hidden = !on;
+}
+function stopLive() {
+  clearInterval(liveTimer);
+  if (!live) return;
+  live.destroy(); live = null;
+  V.setLive(null);
+  $('live3d').hidden = $('legend').hidden = true;
+  // A canvas keeps its old GPU context, so swap in a fresh one
+  const c = $('live3d').cloneNode(); $('live3d').replaceWith(c);
+  liveButtons();
+}
+async function startLive() {
+  if (starting) return;
+  if (!supported()) return notice('Play needs an up-to-date Edge or Chrome with graphics acceleration on.', 'bad');
+  setArranging(false);
+  runId = null;
+  preview(!!shown);
+  starting = true; liveButtons();
+  await new Promise(r => setTimeout(r, 30));           // let the button repaint first
+  try {
+    $('live3d').hidden = false;
+    live = await Live.create($('live3d'), V.liveScene(), {
+      count: +$('count').value,
+      budget: kind === 'plane' ? 7e6 : 4e6,           // wings are thin, so they need smaller cells
+      onLost: () => { stopLive(); notice('The graphics card stopped the live wind. Press Play to try again.', 'bad'); } });
+    live.running = true;
+    V.setLive(live, speedMs);
+    $('modes').hidden = true; $('legend').hidden = $('calmRow').hidden = $('countRow').hidden = false;
+    $('legTitle').textContent = 'Energy the air has lost to drag';
+    $('legLo').textContent = 'None'; $('legMid').textContent = 'Half'; $('legHi').textContent = 'All';
+    const g = $('legBar').getContext('2d'), k = g.createLinearGradient(0, 0, $('legBar').width, 0);
+    k.addColorStop(0, '#338ced'); k.addColorStop(0.5, matchMedia('(prefers-color-scheme: dark)').matches ? '#f2b84d' : '#cc850d'); k.addColorStop(1, '#ed4540');
+    g.fillStyle = k; g.fillRect(0, 0, $('legBar').width, 10);
+    liveTimer = setInterval(readout, 300);
+  } catch (e) {
+    $('live3d').hidden = true;
+    notice(e.message, 'bad');
+  }
+  starting = false; liveButtons(); render();
+}
+function readout() {
+  if (!live) return;
+  const v = speedMs(), slow = live.slowdown(v), dl = $('roStats');
+  dl.replaceChildren();
+  const row = (a, b) => dl.append(el('dt', { textContent: a }), el('dd', { textContent: b }));
+  row('Wind', `${fmt(n('speed'))} ${$('speedUnit').selectedOptions[0].text}`);
+  if (slow) row('Slow motion', slow > 1.5 ? `${fmt(slow, 2)}× slower` : 'real time');
+  $('roMsg').textContent = live.time > live.flight ? 'Live view is for seeing the flow. For numbers, press Measure drag.' : 'The flow is still forming.';
+}
+$('play').onclick = () => { if (!live) startLive(); else { live.running = !live.running; liveButtons(); } };
+$('replay').onclick = () => { stopLive(); startLive(); };
+$('leave').onclick = () => { stopLive(); preview(false); };
+
+// ---------------------------------------------------------------- numbers
+// Coefficients for planes use wing area, everything else the frontal area.
+function figures(r) {
+  const q = r.result, p = r.params, plane = p.kind === 'plane';
+  const ref = plane ? (p.wing_area || q.top_area) : q.frontal_area;
+  const k = q.frontal_area / ref;
+  return { ref, plane, cd: q.cd * k, cl: q.cl * k, wob: q.cd_wobble / Math.max(1e-9, Math.abs(q.cd)),
+    drag: q.drag_n, area: q.cd * q.frontal_area, lift: q.lift_n };
+}
+const rho = r => r.params.density || 1.225;
+const mph = r => `${fmt(r.params.speed / 0.44704)} mph (${fmt(r.params.speed)} m/s)`;
+
+function results(r) {
+  const box = $('one');
+  box.replaceChildren();
+  if (!r) return void box.append(el('h2', { textContent: 'Results' }),
+    el('p', { className: 'hint', textContent: 'Press Measure drag and the results show up here.' }));
+  const nm = el('input', { value: r.name, maxLength: 80, ariaLabel: 'Test name' });
+  nm.onchange = () => post(`runs/${r.id}/rename`, { name: nm.value }).then(poll);
+  box.append(el('h2', {}, nm));
+  if (r.status !== 'done') {
+    const t = { running: 'Testing now…', queued: 'Waiting for the test before it to finish.', cancelled: 'Stopped before it finished.' };
+    box.append(el('p', { className: r.status === 'failed' ? 'error' : 'hint', textContent: t[r.status] || r.error || 'This test failed.' }));
+    if (r.detail) box.append(el('details', {}, el('summary', { textContent: 'Technical details' }),
+      el('pre', { textContent: r.detail, style: 'white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px' })));
+    return;
+  }
+  const q = r.result, f = figures(r);
+  box.append(el('div', { className: 'hero', textContent: `${fmt(q.drag_n)} N` }),
+    el('p', { textContent: `of drag (${fmt(q.drag_n / 4.44822)} lbf) at ${mph(r)}${rho(r) === 1.225 ? '' : `, air density ${fmt(rho(r))} kg/m³`}` }));
+  const dl = el('dl');
+  const row = (a, b) => dl.append(el('dt', { textContent: a }), el('dd', { textContent: b }));
+  row('Drag coefficient (Cd)', fmt(f.cd));
+  if (f.plane) {
+    row('Lift', `${fmt(q.lift_n)} N`);
+    row('Lift coefficient (Cl)', fmt(f.cl));
+    row('Lift ÷ drag', fmt(q.lift_n / q.drag_n));
+    row(r.params.wing_area ? 'Wing area' : 'Area seen from above', `${fmt(f.ref)} m²`);
+  } else {
+    row(q.lift_n < 0 ? 'Downforce' : 'Lift', `${fmt(Math.abs(q.lift_n))} N`);
+    row('Frontal area', `${fmt(q.frontal_area)} m²`);
+  }
+  row('Drag area (Cd × area)', `${fmt(f.area)} m²`);
+  if (Math.abs(q.side_n) > 0.03 * Math.abs(q.drag_n)) row('Side force', `${fmt(q.side_n)} N`);
+  row('From shape', `${Math.round(q.drag_pressure_n / q.drag_n * 100)}%`);
+  row('From skin friction', `${Math.round(q.drag_friction_n / q.drag_n * 100)}%`);
+  row('Power to push through', `${fmt(q.power_w / 745.7)} hp`);
+  box.append(dl);
+  const warn = [];
+  if (!q.steady) warn.push(`The airflow never fully settled. Drag was still moving by about ±${(f.wob * 100).toFixed(1)}%, so treat small differences with care.`);
+  if (q.reynolds < 1e5) warn.push('This is small or slow enough that real air may flow more smoothly than the test assumes. Expect less accurate numbers.');
+  if (r.params.quality === 'quick') warn.push('Quick quality is only a rough answer.');
+  if (f.plane && !r.params.wing_area) warn.push('Cd and Cl use the whole area seen from above. Enter the wing area to match published figures.');
+  if (warn.length) box.append(el('div', { className: 'warnbox' }, ...warn.map((w, i) =>
+    el('p', { textContent: w, style: i === warn.length - 1 ? 'margin:0' : '' }))));
+  box.append(el('details', {}, el('summary', { textContent: 'Test details' }), el('p', { className: 'hint', style: 'margin-top:6px',
+    textContent: `${r.params.quality[0].toUpperCase() + r.params.quality.slice(1)} quality, ${q.cells.toLocaleString('en-US')} air cells, ` +
+      `${q.steps} steps, ${Math.round(q.seconds)} seconds.${q.half ? ' Left and right match, so one half was tested and mirrored.' : ''} Air density ${fmt(rho(r), 4)} kg/m³. Reynolds number ${q.reynolds.toExponential(1)}.` })));
+}
+
+const METRICS = {
+  drag: ['Drag', 'N', f => f.drag], cd: ['Drag coefficient', '', f => f.cd],
+  area: ['Drag area', 'm²', f => f.area], lift: ['Lift', 'N', f => f.lift],
+};
+function compare() {
+  const rs = state.runs.filter(r => picked.has(r.id) && r.status === 'done').sort((a, b) => a.created - b.created);
+  $('compare').hidden = rs.length < 2;
+  if (rs.length < 2) return;
+  const box = $('cmp');
+  box.replaceChildren();
+  const sel = el('select', { ariaLabel: 'Compare by' });
+  for (const [k, m] of Object.entries(METRICS)) sel.append(el('option', { value: k, textContent: m[0], selected: k === metric }));
+  sel.onchange = () => { metric = sel.value; compare(); };
+  box.append(sel);
+  const [, unit, get] = METRICS[metric];
+  const figs = rs.map(figures), vals = figs.map(get), max = Math.max(...vals.map(Math.abs)) || 1;
+  rs.forEach((r, i) => {
+    const d = (vals[i] - vals[0]) / Math.abs(vals[0]);
+    const noise = Math.max(0.01, 2 * Math.hypot(figs[i].wob, figs[0].wob));
+    const note = i === 0 ? 'Compared against this one' : metric !== 'lift' && Math.abs(d) < noise
+      ? `${pct(d)}, too close to call` : pct(d);
+    box.append(el('div', { className: 'crow', title: `${r.name}: ${fmt(vals[i], 4)} ${unit}` },
+      el('div', {}, el('span', { textContent: r.name }), el('b', { textContent: `${fmt(vals[i])} ${unit}` })),
+      el('div', { className: 'track' }, el('i', { style: `width:${Math.abs(vals[i]) / max * 100}%` })),
+      el('small', { textContent: note })));
+  });
+  const w = [];
+  if (metric === 'drag' && new Set(rs.map(r => r.params.speed.toFixed(2))).size > 1) w.push('These ran at different speeds. Compare drag area instead.');
+  if (/drag|lift/.test(metric) && new Set(rs.map(rho)).size > 1) w.push('These ran in air of different density, which changes the forces. Compare drag area to judge the shapes alone.');
+  if (new Set(rs.map(r => r.params.quality)).size > 1) w.push('These ran at different quality settings, which shifts the numbers. Rerun them at the same one.');
+  if (new Set(rs.map(r => r.params.ground)).size > 1) w.push('Some of these ran on a road and some in open air.');
+  if (w.length) box.append(el('div', { className: 'warnbox', textContent: w.join(' ') }));
+}
+
+function liveChart(h) {
+  const svg = $('live');
+  svg.toggleAttribute('hidden', !(h?.length > 15));
+  if (!(h?.length > 15)) return;
+  const y = h.slice(10), s = [...y].sort((a, b) => a - b), at = p => s[Math.floor(p * (s.length - 1))];
+  let lo = at(0.03), hi = at(0.97);
+  const pad = Math.max((hi - lo) * 0.2, Math.abs(hi) * 0.02, 1e-4);
+  lo -= pad; hi += pad;
+  const X = i => 2 + i / (y.length - 1) * 262, Y = v => 84 - (Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo) * 62;
+  const last = y[y.length - 1];
+  svg.innerHTML = `<text x="2" y="11">Drag coefficient so far (frontal area)</text>
+    <line x1="2" x2="264" y1="86" y2="86" stroke="var(--line)"/>
+    <polyline fill="none" stroke="var(--series)" stroke-width="2" stroke-linejoin="round" points="${y.map((v, i) => X(i).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ')}"/>
+    <circle cx="${X(y.length - 1)}" cy="${Y(last)}" r="4" fill="var(--series)" stroke="var(--panel)" stroke-width="2"/>
+    <text x="272" y="${Y(last) + 4}">${last.toFixed(3)}</text>`;
+}
+
+// ---------------------------------------------------------------- drawing
+function item(label, small, on, click, del) {
+  const x = el('button', { className: 'x', textContent: '✕', title: 'Delete', ariaLabel: 'Delete ' + label });
+  x.onclick = del;
+  const b = el('button', { className: 'name', textContent: label, title: label });
+  b.onclick = click;
+  return el('li', { className: on ? 'on' : '' }, b, el('small', { textContent: small }), x);
+}
+async function remove(path, label) {
+
+  if (!confirm(`Delete "${label}"? This can't be undone.`)) return;
+  try { await api(path, { method: 'DELETE' }); localStorage.removeItem('setup-' + path.split('/')[1]); await poll(); } catch (e) { alert(e.message); }
+}
+let lastDraw = '';
+function render() {
+  const m = state.models.find(x => x.id === modelId);
+  $('after').hidden = $('repair').hidden = !(m && (m.status === 'ready' || m.version));
+  document.querySelector('.samples').hidden = state.models.length > 0;
+  $('empty').hidden = !!(m || shown);
+  if (m) {
+    if (m.status === 'failed') notice(m.error, 'bad');
+    else if (m.status === 'working') notice('');
+    else if (m.report?.wrapped) notice('Rebuilt as one sealed shape. Check that it still looks right.', 'warn');
+    else if (m.report?.sealed === false) notice(m.report.filled
+      ? 'Openings filled. Some gaps between panels are left, which is fine: tiny ones close by themselves in the wind.'
+      : 'This model has openings, so air can get inside it. Tiny gaps don\'t matter. For a missing underside, look under Fix this model.');
+    else notice('');
+  }
+  $('run').disabled = !m || m.status !== 'ready';
+  liveButtons();
+
+  const act = active(), w = m?.status === 'working';
+  $('busy').hidden = !act && !w;
+  if (w && !act) {
+    $('busyText').textContent = `Preparing ${m.name}: ${m.stage?.toLowerCase() || 'waiting'}`;
+    $('busyBar').style.width = (m.progress || 0) * 100 + '%';
+    $('cancel').hidden = $('finish').hidden = true;
+    liveChart(null);
+  } else if (act) {
+    const more = state.runs.filter(r => r.status === 'queued').length - (act.status === 'queued' ? 1 : 0);
+    $('busyText').textContent = `${act.stage || 'Waiting'}: ${act.name}` + (more > 0 ? ` (${more} more waiting)` : '');
+    $('busyBar').style.width = (act.progress || 0) * 100 + '%';
+    $('cancel').hidden = false;
+    $('finish').hidden = !(act.history?.length > 60);
+    if (!act.history?.length) $('finish').disabled = false;
+    liveChart(act.history);
+  }
+
+  // Rebuilding lists every poll would steal focus, so only do it on change
+  const key = JSON.stringify([state.models.map(x => [x.id, x.name, x.status]), state.runs.map(r => [r.id, r.name, r.status]), modelId, runId, [...picked]]);
+  if (key === lastDraw) return;
+  lastDraw = key;
+  $('models').replaceChildren(...[...state.models].sort((a, b) => b.created - a.created).map(x =>
+    item(x.name, x.status === 'ready' ? '' : x.status === 'failed' ? 'failed' : 'preparing', x.id === modelId,
+      () => selectModel(x.id), () => remove('models/' + x.id, x.name))));
+  const done = [...state.runs].sort((a, b) => b.created - a.created);
+  $('testsHint').textContent = done.length ? 'Tick two or more to compare them.' : 'No tests yet.';
+  $('runs').replaceChildren(...done.map(r => {
+    const li = item(r.name, r.status === 'done' ? `${fmt(r.result.drag_n)} N` : r.status, r.id === runId,
+      () => selectRun(r.id), () => remove('runs/' + r.id, r.name));
+    const c = el('input', { type: 'checkbox', checked: picked.has(r.id), disabled: r.status !== 'done', ariaLabel: 'Compare ' + r.name });
+    c.onchange = () => { c.checked ? picked.add(r.id) : picked.delete(r.id); compare(); };
+    li.prepend(c);
+    return li;
+  }));
+  results(state.runs.find(r => r.id === runId));
+  compare();
+}
+
+let was = {}, timer, version;
+async function poll() {
+  clearTimeout(timer);
+  try {
+    state = await (await api('state')).json();
+    if (version && state.build !== version && !live) return void location.reload();
+    version ??= state.build;
+    if (modelId && !state.models.some(m => m.id === modelId)) { modelId = modelVer = null; }
+    if (runId && !state.runs.some(r => r.id === runId)) { runId = shown = null; preview(true); }
+    for (const id of [...picked]) if (!state.runs.some(r => r.id === id)) picked.delete(id);
+    render();
+    loadModel();
+    for (const r of state.runs) {
+      if (r.status === 'done' && was[r.id] && was[r.id] !== 'done' && (runId === r.id || !runId)) selectRun(r.id);
+      was[r.id] = r.status;
+    }
+  } catch { notice('The app has stopped. Start it again with "Air Drag".', 'bad'); }
+  timer = setTimeout(poll, active() || state.models.some(m => m.status === 'working') ? 700 : 3000);
+}
+syncPanel();
+poll().then(() => {
+  const last = [...state.models].filter(m => m.status === 'ready').sort((a, b) => b.created - a.created)[0];
+  if (last && !modelId) selectModel(last.id);
+});

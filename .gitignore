@@ -1,0 +1,14 @@
+# Other software, installed separately
+.venv/
+solver/
+mpi/
+
+# Your models and results stay on this PC
+library/
+runs/
+
+# Made by the app or specific to one PC
+app.log
+*.lnk
+__pycache__/
+.claude/

@@ -1,0 +1,609 @@
+// Live airflow on the graphics card (WebGPU).
+//
+// A lattice Boltzmann solver (D3Q19, regularized collision, Smagorinsky
+// turbulence model) steps the air around a voxel copy of the model while
+// particles ride along in it. It is coarse on purpose, so it can run live.
+// The numbers people should trust come from the OpenFOAM test instead.
+//
+// Lattice units: one cell, one step, air density 1, wind speed U0.
+
+const U0 = 0.08;
+const DIRS = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+  [1, 1, 0], [-1, -1, 0], [1, 0, 1], [-1, 0, -1], [0, 1, 1], [0, -1, -1],
+  [1, -1, 0], [-1, 1, 0], [1, 0, -1], [-1, 0, 1], [0, 1, -1], [0, -1, 1]];
+const OPP = i => i === 0 ? 0 : i % 2 ? i + 1 : i - 1;
+const W = i => i === 0 ? 1 / 3 : i < 7 ? 1 / 18 : 1 / 36;
+const FLUID = 0, SOLID = 1, WIND = 2, OUTLET = 3, SKIN = 4;   // SKIN: air touching the model
+export const MOST = 200000;             // particles the slider can ask for
+const GY = 32, GZ = 20;                // squares of the release window that keep score
+const SCOUT = 5;                       // one particle in this many is released anywhere, not just where drag is
+
+export const supported = () => !!navigator.gpu;
+
+// ---------------------------------------------------------------- voxels
+
+/** Mark the cells inside a sealed mesh by counting surface crossings along z. */
+export function voxelize(pos, idx, origin, dx, [nx, ny, nz]) {
+  const solid = new Uint8Array(nx * ny * nz);
+  const cols = new Map();
+  const jx = 0.00137, jy = 0.00211;      // keeps rays off exact edges
+  const g = (i, k) => (pos[i * 3 + k] - origin[k]) / dx;
+  for (let t = 0; t < idx.length; t += 3) {
+    const ax = g(idx[t], 0), ay = g(idx[t], 1), az = g(idx[t], 2);
+    const bx = g(idx[t + 1], 0), by = g(idx[t + 1], 1), bz = g(idx[t + 1], 2);
+    const cx = g(idx[t + 2], 0), cy = g(idx[t + 2], 1), cz = g(idx[t + 2], 2);
+    const det = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (det === 0) continue;
+    const x0 = Math.max(0, Math.ceil(Math.min(ax, bx, cx) - jx)), x1 = Math.min(nx - 1, Math.floor(Math.max(ax, bx, cx) - jx));
+    const y0 = Math.max(0, Math.ceil(Math.min(ay, by, cy) - jy)), y1 = Math.min(ny - 1, Math.floor(Math.max(ay, by, cy) - jy));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const px = x + jx - ax, py = y + jy - ay;
+      const u = (px * (cy - ay) - (cx - ax) * py) / det, v = ((bx - ax) * py - px * (by - ay)) / det;
+      if (u < 0 || v < 0 || u + v > 1) continue;
+      const key = y * nx + x;
+      let c = cols.get(key);
+      if (!c) cols.set(key, c = []);
+      c.push([az + u * (bz - az) + v * (cz - az), det > 0 ? -1 : 1]);   // facing down: going in
+    }
+  }
+  for (const [key, c] of cols) {
+    c.sort((a, b) => a[0] - b[0]);
+    let depth = 0;
+    for (let k = 0; k + 1 < c.length; k++) {
+      depth += c[k][1];
+      if (depth <= 0) continue;
+      let a = Math.ceil(c[k][0]), b = Math.floor(c[k + 1][0]);
+      if (a > b) a = b = Math.round((c[k][0] + c[k + 1][0]) / 2);        // thinner than a cell: keep it
+      for (let z = Math.max(1, a); z <= Math.min(nz - 2, b); z++) solid[z * nx * ny + key] = 1;
+    }
+  }
+  return solid;
+}
+
+/** The same for a model that isn't airtight, whatever way its panels face: wall off every cell the surface
+ *  passes through, let air in from outside, and call anything it can't reach solid. Gaps narrower than a cell
+ *  close by themselves. Real openings stay open. */
+export function voxelizeOpen(pos, idx, origin, dx, dims) {
+  const [nx, ny, nz] = dims, n = nx * ny * nz, step = [1, nx, nx * ny], j = [0.00137, 0.00211];
+  const cell = new Uint8Array(n), face = new Map();        // 0 unseen, 1 wall, 2 air
+  const p = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  for (let t = 0; t < idx.length; t += 3) {
+    for (let c = 0; c < 3; c++) for (let k = 0; k < 3; k++) p[c][k] = (pos[idx[t + c] * 3 + k] - origin[k]) / dx;
+    const [a, b, c] = p;
+    for (let w = 0; w < 3; w++) {          // look along each axis in turn
+      const u = (w + 1) % 3, v = (w + 2) % 3;
+      const det = (b[u] - a[u]) * (c[v] - a[v]) - (c[u] - a[u]) * (b[v] - a[v]);
+      if (Math.abs(det) < 1e-12) continue;
+      const u0 = Math.max(1, Math.ceil(Math.min(a[u], b[u], c[u]) - j[0])), u1 = Math.min(dims[u] - 2, Math.floor(Math.max(a[u], b[u], c[u]) - j[0]));
+      const v0 = Math.max(1, Math.ceil(Math.min(a[v], b[v], c[v]) - j[1])), v1 = Math.min(dims[v] - 2, Math.floor(Math.max(a[v], b[v], c[v]) - j[1]));
+      for (let q = v0; q <= v1; q++) for (let r = u0; r <= u1; r++) {
+        const pu = r + j[0] - a[u], pv = q + j[1] - a[v];
+        const s = (pu * (c[v] - a[v]) - (c[u] - a[u]) * pv) / det, m = ((b[u] - a[u]) * pv - pu * (b[v] - a[v])) / det;
+        if (s < 0 || m < 0 || s + m > 1) continue;
+        const h = a[w] + s * (b[w] - a[w]) + m * (c[w] - a[w]), k = Math.round(h);
+        if (k < 1 || k > dims[w] - 2) continue;
+        const at = r * step[u] + q * step[v] + k * step[w];
+        cell[at] = 1;
+        // remember where the nearest bit of surface is: which axis, and on which side
+        const o = face.get(at);
+        if (!o || Math.abs(h - k) < Math.abs(o[1])) face.set(at, [w, h - k]);
+      }
+    }
+  }
+  const queue = new Int32Array(n);
+  let head = 0, tail = 0;
+  const reach = c => { if (!cell[c]) { cell[c] = 2; queue[tail++] = c; } };
+  for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++)
+    if (!x || !y || !z || x === nx - 1 || y === ny - 1 || z === nz - 1) reach(x + nx * (y + ny * z));
+  while (head < tail) {
+    const c = queue[head++], x = c % nx, y = Math.floor(c / nx) % ny, z = Math.floor(c / (nx * ny));
+    if (x) reach(c - 1); if (x < nx - 1) reach(c + 1);
+    if (y) reach(c - nx); if (y < ny - 1) reach(c + nx);
+    if (z) reach(c - nx * ny); if (z < nz - 1) reach(c + nx * ny);
+  }
+  // A wall cell whose centre is on the open side of a solid part is really air
+  const solid = new Uint8Array(n);
+  for (let c = 0; c < n; c++) solid[c] = cell[c] === 2 ? 0 : 1;
+  for (const [c, [w, d]] of face) {
+    const s = d > 0 ? step[w] : -step[w];
+    if (cell[c + s] === 0 && cell[c - s] === 2) solid[c] = 0;
+  }
+  return solid;
+}
+
+/** Choose a tunnel around the model and a cell size that hits the cell budget. */
+export function layout(box, ground, budget) {
+  const s = [0, 1, 2].map(k => box.max[k] - box.min[k]);
+  const sa = Math.min(Math.sqrt(s[1] * s[2]), 1.2 * Math.max(s[2], 0.35 * s[1]));
+  const lo = [box.min[0] - 0.4 * s[0] - 1.0 * sa, box.min[1] - 1.3 * sa, ground ? 0 : box.min[2] - 1.4 * sa];
+  const hi = [box.max[0] + 1.0 * s[0] + 2.2 * sa, box.max[1] + 1.3 * sa, box.max[2] + 1.4 * sa];
+  const vol = [0, 1, 2].reduce((p, k) => p * (hi[k] - lo[k]), 1);
+  const dx = Math.cbrt(vol / budget);
+  const dims = [0, 1, 2].map(k => Math.max(24, Math.round((hi[k] - lo[k]) / dx / 4) * 4));
+  // Cell centres sit at whole numbers; the road surface is half a cell above layer 0
+  return { dx, dims, origin: [lo[0], lo[1], ground ? -0.5 * dx : lo[2]] };
+}
+
+function flagCells(solid, [nx, ny, nz]) {
+  const f = new Uint32Array(nx * ny * nz);
+  for (let z = 0, c = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++, c++) {
+    if (x === 0 || y === 0 || z === 0 || y === ny - 1 || z === nz - 1) f[c] = WIND;
+    else if (x === nx - 1) f[c] = OUTLET;
+    else if (solid[c]) f[c] = SOLID;
+    else for (let i = 1; i < 19; i++) {
+      if (solid[c + DIRS[i][0] + nx * (DIRS[i][1] + ny * DIRS[i][2])]) { f[c] = SKIN; break; }
+    }
+  }
+  return f;
+}
+
+// ---------------------------------------------------------------- shaders
+
+const COMMON = `
+struct Params { nx: u32, ny: u32, nz: u32, n: u32,
+  emitLo: vec2f, emitHi: vec2f, steps: f32, frame: u32, fill: f32, u0: f32,
+  count: u32, report: f32, pad0: u32, pad1: u32 };
+`;
+const sum = (f) => DIRS.map((d, i) => f(i, d)).filter(Boolean).join(' + ').replace(/\+ -/g, '- ') || '0.0';
+const axis = (v, k) => sum((i, d) => d[k] ? `${d[k] < 0 ? '-' : ''}${v}${i}` : '');
+const dot = (d, v = 'u') => ['x', 'y', 'z'].map((a, k) => d[k] ? `${d[k] < 0 ? '-' : '+'}${v}.${a}` : '').join('').replace(/^\+/, '') || '0.0';
+const off = d => `${d[0]} + nx * (${d[1]} + ny * (${d[2]}))`;
+const MOMENTS = `
+  let r = ${sum(i => `f${i}`)};
+  let rho = 1.0 + r;
+  let u = vec3f(${[0, 1, 2].map(k => axis('f', k)).join(', ')}) / rho;`;
+const EQ = i => `${W(i)} * (r + rho * (3.0 * e${i} + 4.5 * e${i} * e${i} - uu))`;
+
+const STEP = COMMON + `
+@group(0) @binding(0) var<storage, read> A: array<f32>;
+@group(0) @binding(1) var<storage, read_write> B: array<f32>;
+@group(0) @binding(2) var<storage, read> flags: array<u32>;
+@group(0) @binding(3) var<uniform> P: Params;
+@compute @workgroup_size(8, 8, 4)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= P.nx || g.y >= P.ny || g.z >= P.nz) { return; }
+  let nx = i32(P.nx); let ny = i32(P.ny); let N = i32(P.n);
+  let c = i32(g.x) + nx * (i32(g.y) + ny * i32(g.z));
+  let kind = flags[c];
+  if (kind == ${SOLID}u || kind == ${WIND}u) { return; }
+  if (kind == ${OUTLET}u) {
+    let s = c - 1;
+    ${DIRS.map((_, i) => `let f${i} = A[${i} * N + s];`).join(' ')}
+    ${MOMENTS.replace('let u =', 'let v =')}
+    let u = clamp(v, vec3f(0.0, -0.1, -0.1), vec3f(0.16, 0.1, 0.1));
+    let uu = 1.5 * dot(u, u);
+    ${DIRS.map((d, i) => `{ let e = ${dot(d)}; B[${i} * N + c] = ${W(i)} * (3.0 * e + 4.5 * e * e - uu); }`).join('\n    ')}
+    return;
+  }
+  // Pull each population from its upstream neighbour
+  let f0 = A[c];
+  ${DIRS.slice(1).map((d, k) => `var f${k + 1} = A[${k + 1} * N + c - (${off(d)})];`).join('\n  ')}
+  if (kind == ${SKIN}u) {      // bounce off the model
+    ${DIRS.slice(1).map((d, k) => `if (flags[c - (${off(d)})] == ${SOLID}u) { f${k + 1} = A[${OPP(k + 1)} * N + c]; }`).join('\n    ')}
+  }
+  ${MOMENTS}
+  let uu = 1.5 * dot(u, u);
+  ${DIRS.map((d, i) => `let e${i} = ${dot(d)}; let q${i} = ${EQ(i)}; let n${i} = f${i} - q${i};`).join('\n  ')}
+  // Non-equilibrium stress, which also drives the turbulence model
+  let sxx = ${sum((i, d) => d[0] ? `n${i}` : '')};
+  let syy = ${sum((i, d) => d[1] ? `n${i}` : '')};
+  let szz = ${sum((i, d) => d[2] ? `n${i}` : '')};
+  let sxy = ${sum((i, d) => d[0] * d[1] ? `${d[0] * d[1] < 0 ? '-' : ''}n${i}` : '')};
+  let sxz = ${sum((i, d) => d[0] * d[2] ? `${d[0] * d[2] < 0 ? '-' : ''}n${i}` : '')};
+  let syz = ${sum((i, d) => d[1] * d[2] ? `${d[1] * d[2] < 0 ? '-' : ''}n${i}` : '')};
+  let mag = sqrt(sxx * sxx + syy * syy + szz * szz + 2.0 * (sxy * sxy + sxz * sxz + syz * syz));
+  let t0 = 0.5006;
+  let tau = 0.5 * (t0 + sqrt(t0 * t0 + 0.7642 * mag / rho));
+  let k = 1.0 - 1.0 / tau;
+  let tr = (sxx + syy + szz) / 3.0;
+  ${DIRS.map((d, i) => {
+    const t = [];
+    ['xx', 'yy', 'zz'].forEach((s, a) => d[a] && t.push(`s${s}`));
+    if (d[0] * d[1]) t.push(`${2 * d[0] * d[1]}.0 * sxy`);
+    if (d[0] * d[2]) t.push(`${2 * d[0] * d[2]}.0 * sxz`);
+    if (d[1] * d[2]) t.push(`${2 * d[1] * d[2]}.0 * syz`);
+    return `B[${i} * N + c] = q${i} + k * ${W(i) * 4.5} * (${t.join(' + ') || '0.0'} - tr);`;
+  }).join('\n  ')}
+}`;
+
+const FIELD = COMMON + `
+@group(0) @binding(0) var<storage, read> A: array<f32>;
+@group(0) @binding(1) var<storage, read_write> V: array<vec4f>;
+@group(0) @binding(2) var<storage, read> flags: array<u32>;
+@group(0) @binding(3) var<uniform> P: Params;
+@group(0) @binding(4) var<storage, read_write> force: array<atomic<i32>, 4>;
+@compute @workgroup_size(8, 8, 4)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= P.nx || g.y >= P.ny || g.z >= P.nz) { return; }
+  let nx = i32(P.nx); let ny = i32(P.ny); let N = i32(P.n);
+  let c = i32(g.x) + nx * (i32(g.y) + ny * i32(g.z));
+  let kind = flags[c];
+  if (kind == ${SOLID}u) { V[c] = vec4f(0.0); return; }
+  ${DIRS.map((_, i) => `let f${i} = A[${i} * N + c];`).join(' ')}
+  ${MOMENTS}
+  V[c] = vec4f(u, r);
+  if (kind == ${SKIN}u) {      // push of the air on the model, by momentum exchange
+    var F = vec3f(0.0);
+    ${DIRS.slice(1).map((d, k) => `if (flags[c + (${off(d)})] == ${SOLID}u) { F += 2.0 * f${k + 1} * vec3f(${d.map(x => x + '.0')}); }`).join('\n    ')}
+    atomicAdd(&force[0], i32(F.x * 1e6)); atomicAdd(&force[1], i32(F.y * 1e6)); atomicAdd(&force[2], i32(F.z * 1e6));
+  }
+}`;
+
+// pos.w: steps lived (negative while waiting to be released). vel.w: share of energy left.
+// home: the square it was released from, the most trouble it met, and whether it has reported that.
+// The score sheet holds two numbers per square: trouble met (in thousandths) and particles counted.
+const MOVE = COMMON + `
+struct Particle { pos: vec4f, vel: vec4f, home: vec4f };
+@group(0) @binding(0) var<storage, read_write> parts: array<Particle>;
+@group(0) @binding(1) var<storage, read> V: array<vec4f>;
+@group(0) @binding(2) var<storage, read> flags: array<u32>;
+@group(0) @binding(3) var<uniform> P: Params;
+@group(0) @binding(4) var<storage, read_write> score: array<atomic<u32>>;
+fn cell(q: vec3i) -> i32 { return q.x + i32(P.nx) * (q.y + i32(P.ny) * q.z); }
+fn sample(p: vec3f) -> vec4f {
+  let b = clamp(vec3i(floor(p)), vec3i(0), vec3i(i32(P.nx), i32(P.ny), i32(P.nz)) - 2);
+  let t = clamp(p - vec3f(b), vec3f(0.0), vec3f(1.0));
+  let c = cell(b); let y = i32(P.nx); let z = y * i32(P.ny);
+  return mix(mix(mix(V[c], V[c + 1], t.x), mix(V[c + y], V[c + y + 1], t.x), t.y),
+    mix(mix(V[c + z], V[c + z + 1], t.x), mix(V[c + z + y], V[c + z + y + 1], t.x), t.y), t.z);
+}
+fn rand(seed: u32) -> f32 {
+  var s = seed * 747796405u + 2891336453u;
+  s = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return f32((s >> 22u) ^ s) / 4294967296.0;
+}
+// Particles are sent mostly where earlier ones lost energy; scouts go anywhere
+fn release(i: u32, s: u32) -> vec3f {
+  var best = vec3f(0.0); var top = -1.0;
+  for (var t = 0u; t < 10u; t++) {
+    let r = vec2f(rand(s + t * 3u), rand(s + t * 3u + 1u));
+    let q = min(vec2u(r * vec2f(${GY}.0, ${GZ}.0)), vec2u(${GY - 1}u, ${GZ - 1}u));
+    let c = q.x + ${GY}u * q.y;
+    if (i % ${SCOUT}u == 0u) { return vec3f(r, f32(c)); }
+    let seen = f32(atomicLoad(&score[2u * c + 1u]));
+    let w = select(0.0, f32(atomicLoad(&score[2u * c])) / 1000.0 / max(seen, 1.0), seen > 0.0);
+    if (w > top) { top = w; best = vec3f(r, f32(c)); }
+    if (rand(s + t * 3u + 2u) < w) { return vec3f(r, f32(c)); }
+  }
+  return best;
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x;
+  if (i >= P.count) { return; }
+  var p = parts[i];
+  let was = p.pos.w;
+  p.pos.w += P.steps;
+  if (p.pos.w < 0.0) { parts[i].pos.w = p.pos.w; return; }
+  var fresh = was < 0.0;
+  if (!fresh) {
+    let a = sample(p.pos.xyz);
+    let m = sample(p.pos.xyz + a.xyz * P.steps * 0.5);
+    p.pos = vec4f(p.pos.xyz + m.xyz * P.steps, p.pos.w);
+    let left = dot(m.xyz, m.xyz) / (P.u0 * P.u0) + 0.6667 * m.w / (P.u0 * P.u0);
+    p.vel = vec4f(m.xyz, mix(p.vel.w, clamp(left, -0.3, 1.3), 0.2));
+    let hi = vec3f(f32(P.nx), f32(P.ny), f32(P.nz)) - 2.0;
+    let out = any(p.pos.xyz < vec3f(0.5)) || any(p.pos.xyz > hi);
+    fresh = out || p.pos.w > P.fill * 3.0 || flags[cell(vec3i(round(clamp(p.pos.xyz, vec3f(0.0), hi))))] == ${SOLID}u;
+    // Trouble is energy lost, or to a lesser degree being shoved aside
+    let bent = length(m.xyz / P.u0 - vec3f(1.0, 0.0, 0.0));
+    p.home.y = max(p.home.y, max(clamp((0.95 - p.vel.w) / 0.9, 0.0, 1.0), 0.25 * smoothstep(0.2, 0.6, bent)));
+    if (p.home.z == 0.0 && (fresh || p.pos.x > P.report)) {
+      let c = u32(p.home.x);
+      atomicAdd(&score[2u * c], u32(p.home.y * 1000.0)); atomicAdd(&score[2u * c + 1u], 1u);
+      p.home.z = 1.0;
+    }
+  }
+  if (fresh) {
+    let s = i * 31u + P.frame * 7919u;
+    let at = release(i, s);
+    p.home = vec4f(at.z, 0.0, 0.0, 0.0);
+    p.pos = vec4f(1.0 + rand(s + 30u) * P.steps * P.u0, mix(P.emitLo, P.emitHi, at.xy), 1.0);
+    p.vel = vec4f(P.u0, 0.0, 0.0, 1.0);
+  }
+  parts[i] = p;
+}`;
+
+const DRAW = `
+struct Cam { vp: mat4x4f, origin: vec4f, eye: vec4f, view: vec4f, base: vec4f, bg: vec4f };
+@group(0) @binding(0) var<uniform> C: Cam;
+struct Particle { pos: vec4f, vel: vec4f, home: vec4f };
+@group(0) @binding(1) var<storage, read> parts: array<Particle>;
+
+struct M { @builtin(position) p: vec4f, @location(0) w: vec3f };
+@vertex fn meshV(@location(0) p: vec3f) -> M { return M(C.vp * vec4f(p, 1.0), p); }
+@fragment fn meshF(m: M) -> @location(0) vec4f {
+  var n = normalize(cross(dpdx(m.w), dpdy(m.w)));
+  if (dot(n, C.eye.xyz - m.w) < 0.0) { n = -n; }
+  let l = 0.42 + 0.4 * max(0.0, dot(n, normalize(vec3f(-3.0, -4.0, 6.0)))) + 0.18 * max(0.0, n.z);
+  return vec4f(C.base.rgb * l, 1.0);
+}
+@fragment fn roadF(m: M) -> @location(0) vec4f {
+  let s = C.base.w; let q = m.w.xy / s; let d = abs(fract(q - 0.5) - 0.5) / fwidth(q);
+  let line = 1.0 - min(min(d.x, d.y), 1.0);
+  let far = smoothstep(14.0, 30.0, length(m.w.xy) / s);
+  return vec4f(mix(mix(C.bg.rgb, C.base.rgb, 0.08 + 0.16 * line), C.bg.rgb, far), 1.0);
+}
+
+struct S { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1) e: f32, @location(2) a: f32, @location(3) bent: f32 };
+@vertex fn dustV(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> S {
+  let q = parts[i];
+  let dx = C.origin.w;
+  let k = array<vec2f, 6>(vec2f(0., -1.), vec2f(1., -1.), vec2f(1., 1.), vec2f(0., -1.), vec2f(1., 1.), vec2f(0., 1.))[v];
+  let head = C.origin.xyz + q.pos.xyz * dx;
+  let tail = head - q.vel.xyz / ${U0} * dx * 2.4;
+  let a = C.vp * vec4f(tail, 1.0); let b = C.vp * vec4f(head, 1.0);
+  if (q.pos.w <= 0.0 || a.w <= 0.0 || b.w <= 0.0) { return S(vec4f(2.0, 2.0, 2.0, 1.0), vec2f(0.0), 0.0, 0.0, 0.0); }
+  let px = C.view.xy;
+  let sa = a.xy / a.w * px; let sb = b.xy / b.w * px;
+  var d = sb - sa; let len = length(d);
+  d = select(vec2f(1.0, 0.0), d / max(len, 1e-6), len > 0.01);
+  let r = C.view.z;
+  let c = select(b, a, k.x < 0.5);
+  let o = d * select(r, -r, k.x < 0.5) + vec2f(-d.y, d.x) * r * k.y;
+  return S(vec4f(c.xy + o / px * c.w, c.zw), k, q.vel.w, min(1.0, q.pos.w / 60.0),
+    length(q.vel.xyz / ${U0} - vec3f(1.0, 0.0, 0.0)));
+}
+fn ramp(t: f32) -> vec3f {      // energy lost: none, half, all
+  let lo = vec3f(0.20, 0.55, 0.93); let hi = vec3f(0.93, 0.27, 0.25);
+  let mid = select(vec3f(0.95, 0.72, 0.30), vec3f(0.80, 0.52, 0.05), C.bg.r > 0.5);
+  return select(mix(mid, hi, t * 2.0 - 1.0), mix(lo, mid, t * 2.0), t < 0.5);
+}
+@fragment fn dustF(s: S) -> @location(0) vec4f {
+  let edge = 1.0 - smoothstep(0.55, 1.0, abs(s.uv.y));
+  let lost = clamp((0.95 - s.e) / 0.9, 0.0, 1.0);
+  // Air the model hasn't slowed or pushed aside fades to C.view.w
+  let shown = max(mix(C.view.w, 0.95, smoothstep(0.02, 0.35, lost)), mix(C.view.w, 0.6, smoothstep(0.08, 0.3, s.bent)));
+  let alpha = edge * s.a * mix(0.15, 1.0, s.uv.x) * shown;
+  return vec4f(ramp(lost), alpha);
+}`;
+
+// ---------------------------------------------------------------- the running simulation
+
+export class Live {
+  /**
+   * scene: {pos, idx, box:{min,max}, ground} in metres, wind towards +x.
+   * avg holds rough [drag, lift] coefficients. They match for blocky shapes but read up to
+   * twice too high on smooth ones, so the app doesn't show them.
+   */
+  static async create(canvas, scene, { budget = 4e6, count = 40000, onLost } = {}) {
+    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('Play needs a graphics card and an up-to-date Edge or Chrome.');
+    const L = adapter.limits;
+    const most = Math.min(L.maxStorageBufferBindingSize, L.maxBufferSize);
+    budget = Math.min(budget, Math.floor(most / 76 * 0.95));
+    const device = await adapter.requestDevice({ requiredLimits: {
+      maxStorageBufferBindingSize: most, maxBufferSize: L.maxBufferSize } });
+    const s = new Live();
+    Object.assign(s, { device, canvas, scene, dead: false, running: false, time: 0, frame: 0, perFrame: 6, busy: 0, count, skipped: 0 });
+    device.lost.then(i => { if (!s.dead) { s.dead = true; onLost?.(i.message); } });
+    try {
+      device.pushErrorScope('out-of-memory');
+      device.pushErrorScope('validation');
+      await s.build(budget);
+      const e = await device.popErrorScope() || await device.popErrorScope();
+      if (e) throw new Error(e.message);
+    } catch (e) { s.destroy(); throw e; }
+    return s;
+  }
+
+  async build(budget) {
+    const { device: d, scene } = this;
+    const lay = layout(scene.box, scene.ground, budget);
+    this.lay = lay;
+    const [nx, ny, nz] = lay.dims, n = nx * ny * nz;
+    const solid = (scene.sealed === false ? voxelizeOpen : voxelize)(scene.pos, scene.idx, lay.origin, lay.dx, lay.dims);
+    const flags = flagCells(solid, lay.dims);
+    const seen = new Uint8Array(ny * nz);
+    for (let c = 0; c < n; c++) if (flags[c] === SOLID) seen[Math.floor(c / nx)] = 1;
+    this.frontal = seen.reduce((a, b) => a + b, 0);
+    if (!this.frontal) throw new Error('This model is too thin for the live view.');
+
+    const buf = (size, usage) => d.createBuffer({ size, usage });
+    const S = GPUBufferUsage.STORAGE, C = GPUBufferUsage.COPY_DST, U = GPUBufferUsage.UNIFORM;
+    const fill = (b, data) => d.queue.writeBuffer(b, 0, data);
+    this.f = [buf(n * 76, S | C), buf(n * 76, S | C)];
+    const flagB = buf(n * 4, S | C), vel = buf(n * 16, S);
+    fill(flagB, flags);
+    // Start with the wind already blowing everywhere. Boundary cells are never
+    // rewritten, so they keep feeding in clean wind from both buffers.
+    const uu = 1.5 * U0 * U0, row = new Float32Array(n);
+    DIRS.forEach((e, i) => {
+      const eu = e[0] * U0;
+      row.fill(W(i) * (3 * eu + 4.5 * eu * eu - uu));
+      for (const b of this.f) d.queue.writeBuffer(b, i * n * 4, row);
+    });
+    this.params = buf(64, U | C);
+    this.force = buf(16, S | C | GPUBufferUsage.COPY_SRC);
+    this.read = buf(16, GPUBufferUsage.MAP_READ | C);
+    this.parts = buf(MOST * 48, S | C | GPUBufferUsage.COPY_SRC);
+    this.score = buf(GY * GZ * 8, S | C | GPUBufferUsage.COPY_SRC);
+    this.flight = nx / U0;                       // steps for the wind to cross the tunnel
+    const b = scene.box, g = k => [(b.min[k] - lay.origin[k]) / lay.dx, (b.max[k] - lay.origin[k]) / lay.dx];
+    this.report = Math.min(nx - 4, g(0)[1] + 0.25 * (g(0)[1] - g(0)[0]));   // just behind the model
+    this.fillParticles(0, MOST, true);
+
+    // Particles start in a window a bit larger than the model's outline
+    const [y0, y1] = g(1), [z0, z1] = g(2), my = 0.12 * (y1 - y0) + 0.12 * (z1 - z0), mz = 0.35 * (z1 - z0);
+    this.emit = [Math.max(1.5, y0 - my), Math.max(1, z0 - mz), Math.min(ny - 2.5, y1 + my), Math.min(nz - 2.5, z1 + mz)];
+
+    const compute = async code => {
+      const module = d.createShaderModule({ code });
+      return d.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } });
+    };
+    [this.step, this.field, this.move] = await Promise.all([STEP, FIELD, MOVE].map(compute));
+    const bind = (p, list) => d.createBindGroup({ layout: p.getBindGroupLayout(0),
+      entries: list.map((x, i) => ({ binding: i, resource: { buffer: x } })) });
+    const [A, B] = this.f;
+    this.stepG = [bind(this.step, [A, B, flagB, this.params]), bind(this.step, [B, A, flagB, this.params])];
+    this.fieldG = [A, B].map(x => bind(this.field, [x, vel, flagB, this.params, this.force]));
+    this.moveG = bind(this.move, [this.parts, vel, flagB, this.params, this.score]);
+    this.side = 0;
+    await this.buildDrawing();
+    this.sum = [0, 0]; this.avg = null; this.samples = 0;
+  }
+
+  /** Queue particles for release. At the start the scouts go first and the rest wait for what they find. */
+  fillParticles(from, to, first) {
+    const p = new Float32Array((to - from) * 12), wait = first ? 1.15 * this.report / U0 : 0;
+    for (let i = from; i < to; i++) p[(i - from) * 12 + 3] = -Math.random() * this.flight - (i % SCOUT ? wait : 0) - 1;
+    this.device.queue.writeBuffer(this.parts, from * 48, p);
+  }
+  setCount(n) {
+    n = Math.max(1000, Math.min(MOST, Math.round(n)));
+    if (n > this.count) this.fillParticles(this.count, n, this.time < this.report / U0);
+    this.count = n;
+  }
+
+  async buildDrawing() {
+    const { device: d, scene } = this;
+    this.ctx = this.canvas.getContext('webgpu');
+    this.format = navigator.gpu.getPreferredCanvasFormat();
+    this.ctx.configure({ device: d, format: this.format, alphaMode: 'opaque' });
+    const V = GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST;
+    const flat = new Float32Array(scene.idx.length * 3);
+    for (let i = 0; i < scene.idx.length; i++) for (let k = 0; k < 3; k++) flat[i * 3 + k] = scene.pos[scene.idx[i] * 3 + k];
+    this.mesh = d.createBuffer({ size: flat.byteLength, usage: V });
+    this.meshN = scene.idx.length;
+    d.queue.writeBuffer(this.mesh, 0, flat);
+    const big = Math.max(...[0, 1, 2].map(k => scene.box.max[k] - scene.box.min[k])), r = big * 8, z = -big * 0.002;
+    this.road = d.createBuffer({ size: 72, usage: V });
+    d.queue.writeBuffer(this.road, 0, new Float32Array([-r, -r, z, r, -r, z, r, r, z, -r, -r, z, r, r, z, -r, r, z]));
+    this.gridSize = big / 5;
+    this.cam = d.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const module = d.createShaderModule({ code: DRAW });
+    const layout = d.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: {} },
+      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }] });
+    const pl = d.createPipelineLayout({ bindGroupLayouts: [layout] });
+    const make = (vs, fs, buffers, blend, write) => d.createRenderPipelineAsync({
+      layout: pl, vertex: { module, entryPoint: vs, buffers },
+      fragment: { module, entryPoint: fs, targets: [{ format: this.format, blend }] },
+      primitive: { topology: 'triangle-list' }, multisample: { count: 4 },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: write, depthCompare: 'less' } });
+    const vb = [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }];
+    const over = { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } };
+    [this.meshP, this.roadP, this.dustP] = await Promise.all([
+      make('meshV', 'meshF', vb, undefined, true), make('meshV', 'roadF', vb, undefined, true),
+      make('dustV', 'dustF', [], over, false)]);
+    this.drawG = d.createBindGroup({ layout, entries: [
+      { binding: 0, resource: { buffer: this.cam } }, { binding: 1, resource: { buffer: this.parts } }] });
+  }
+
+  /** Steps per second the chosen speed would need, before the card's own limit. */
+  wanted(speed) {
+    // At 60 mph the wind takes about 2.5 seconds to pass the model
+    const len = (this.scene.box.max[0] - this.scene.box.min[0]) / this.lay.dx;
+    return len / U0 / 2.5 * (speed / 26.8);
+  }
+
+  /** Queue some steps of air and particles. */
+  advance(enc, steps) {
+    const { device: d } = this, [nx, ny, nz] = this.lay.dims;
+    const p = new ArrayBuffer(64), u = new Uint32Array(p), f = new Float32Array(p);
+    u.set([nx, ny, nz, nx * ny * nz]);
+    f.set(this.emit, 4);
+    f[8] = steps; u[9] = ++this.frame; f[10] = this.flight; f[11] = U0; u[12] = this.count; f[13] = this.report;
+    d.queue.writeBuffer(this.params, 0, p);
+    d.queue.writeBuffer(this.force, 0, new Int32Array(4));
+    const wg = [Math.ceil(nx / 8), Math.ceil(ny / 8), Math.ceil(nz / 4)];
+    const c = enc.beginComputePass();
+    c.setPipeline(this.step);
+    for (let i = 0; i < steps; i++) {
+      c.setBindGroup(0, this.stepG[this.side]);
+      c.dispatchWorkgroups(...wg);
+      this.side ^= 1;
+    }
+    c.setPipeline(this.field); c.setBindGroup(0, this.fieldG[this.side]); c.dispatchWorkgroups(...wg);
+    c.setPipeline(this.move); c.setBindGroup(0, this.moveG); c.dispatchWorkgroups(Math.ceil(this.count / 64));
+    c.end();
+    this.time += steps;
+  }
+
+  /** Advance the air and draw one frame. */
+  tick(camera, speed, theme, dt) {
+    // Redrawing faster than about 75 times a second only takes time away from the air
+    this.skipped += dt;
+    if (this.dead || this.busy > 1 || this.skipped < 0.0125) return;
+    dt = this.skipped; this.skipped = 0;
+    const { device: d } = this, enc = d.createCommandEncoder();
+    let steps = 0;
+    if (this.running) {
+      this.credit = Math.min((this.credit || 0) + this.wanted(speed) * Math.min(dt, 0.1), 200);
+      // At most two batches wait on the card, so the time between frames shows how it's keeping up.
+      // Grow batches while the picture is smooth, shrink them when it drops under about 30 a second.
+      this.perFrame = Math.max(2, Math.min(60, this.perFrame * (dt > 1 / 28 ? 0.93 : dt < 1 / 40 ? 1.03 : 1)));
+      const can = Math.max(2, Math.floor(this.perFrame));
+      steps = Math.min(can, Math.floor(this.credit / 2) * 2);
+      this.credit = Math.min(this.credit - steps, can);
+    }
+    if (this.running) {        // steps per second over the last second or so, idle frames included
+      const keep = Math.exp(-dt / 1.5);
+      this.didSteps = (this.didSteps || 0) * keep + steps;
+      this.didTime = (this.didTime || 0) * keep + dt;
+      this.rate = this.didSteps / this.didTime;
+    }
+    if (steps > 0) this.advance(enc, steps);
+    const reading = steps > 0 && this.read.mapState === 'unmapped';
+    if (reading) enc.copyBufferToBuffer(this.force, 0, this.read, 0, 16);
+    this.draw(enc, camera, theme);
+    d.queue.submit([enc.finish()]);
+    this.busy++;
+    d.queue.onSubmittedWorkDone().then(() => {
+      this.busy--;
+    }).catch(() => {});
+    if (reading) this.read.mapAsync(GPUMapMode.READ).then(() => {
+      const v = new Int32Array(this.read.getMappedRange().slice(0));
+      this.read.unmap();
+      const q = 0.5 * U0 * U0 * this.frontal, now = [v[0] / 1e6 / q, v[2] / 1e6 / q];
+      this.last = now;
+      // Ignore the start-up, then keep a running average
+      if (this.time > this.flight * 0.8) {
+        this.samples++;
+        const a = Math.max(0.004, 1 / this.samples);
+        this.avg = this.avg ? this.avg.map((x, i) => x + (now[i] - x) * a) : now;
+      }
+    }).catch(() => {});
+  }
+
+  draw(enc, camera, theme) {
+    const { device: d, canvas: cv } = this;
+    const dpr = Math.min(devicePixelRatio, 2), w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
+    if (cv.width !== w || cv.height !== h || !this.color) {
+      cv.width = w; cv.height = h;
+      this.color?.destroy(); this.depth?.destroy();
+      const T = format => d.createTexture({ size: [w, h], format, sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      this.color = T(this.format); this.depth = T('depth24plus');
+    }
+    camera.updateMatrixWorld();
+    const m = camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse).elements, u = new Float32Array(36);
+    u.set(m);
+    for (let c = 0; c < 4; c++) u[c * 4 + 2] = 0.5 * (m[c * 4 + 2] + m[c * 4 + 3]);   // depth runs 0..1 here
+    u.set([...this.lay.origin, this.lay.dx], 16);
+    u.set([camera.position.x, camera.position.y, camera.position.z, 1], 20);
+    u.set([w / 2, h / 2, 1.15 * dpr, 0.7 * (this.calm ?? 0.3)], 24);
+    u.set([...theme.model, this.gridSize], 28);
+    u.set([...theme.bg, 1], 32);
+    d.queue.writeBuffer(this.cam, 0, u);
+    const r = enc.beginRenderPass({
+      colorAttachments: [{ view: this.color.createView(), resolveTarget: this.ctx.getCurrentTexture().createView(),
+        clearValue: { r: theme.bg[0], g: theme.bg[1], b: theme.bg[2], a: 1 }, loadOp: 'clear', storeOp: 'discard' }],
+      depthStencilAttachment: { view: this.depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' } });
+    r.setBindGroup(0, this.drawG);
+    if (this.scene.ground && camera.position.z > 0) { r.setPipeline(this.roadP); r.setVertexBuffer(0, this.road); r.draw(6); }
+    r.setPipeline(this.meshP); r.setVertexBuffer(0, this.mesh); r.draw(this.meshN);
+    r.setPipeline(this.dustP); r.draw(6, this.count);
+    r.end();
+  }
+
+  /** How many times slower than real life the picture is running. */
+  slowdown(speed) {
+    if (!this.rate) return null;
+    return 1 / (this.rate * U0 * this.lay.dx / speed);
+  }
+
+  destroy() {
+    this.dead = true;
+    this.device?.destroy();
+  }
+}
