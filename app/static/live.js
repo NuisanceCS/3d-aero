@@ -3,10 +3,13 @@
 // A lattice Boltzmann solver (D3Q19, regularized collision, Smagorinsky
 // turbulence model) steps the air around a voxel copy of the model while
 // particles ride along in it. It is coarse on purpose, so it can run live.
-// Wheels are walls that move: they pass some of their speed to the air.
+// Wheels are walls that move: they pass some of their speed to the air. Their spokes are thinner than a cell and
+// really turn, so they aren't walls: each step, cells partly filled with metal are pulled towards its speed.
 // The numbers people should trust come from the OpenFOAM test instead.
 //
 // Lattice units: one cell, one step, air density 1, wind speed U0.
+
+import { spokes, wheelMesh } from '/wheels.js';
 
 const U0 = 0.08;
 const DIRS = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
@@ -324,7 +327,31 @@ fn rub(u2: vec3f, s: Skin, nu: f32) -> vec3f {      // friction per unit area
   return t / sp * max(pow(sp / (8.3 * pow(max(s.y2, 0.5) / nu, 0.142857)), 1.75), nu * sp / max(s.y2, 0.5));
 }`;
 
-const STEP = grip => COMMON + WALLFN + `
+const TURNS = 64;       // most steps between pictures
+const METAL = (a, b) => `
+struct Wheel { c: vec4f, a: vec4f, s: vec4f };      // middle and radius; axle, spoke position, bore; hub, half spoke, thickness
+struct Turn { road: f32 };
+@group(0) @binding(${a}) var<uniform> wheels: array<Wheel, 8>;
+@group(0) @binding(${b}) var<uniform> T: Turn;
+/** Speed a wheel's metal has at a cell, and how much of the cell it fills right now. */
+fn metal(c: vec3f, k: u32) -> vec4f {
+  let q = wheels[k]; let d = c - q.c.xyz; let ax = vec3f(q.a.xy, 0.0);
+  let p = vec2f(d.x * q.a.y - d.y * q.a.x, d.z); let R = length(p);
+  if (R > q.a.w + 0.5) { return vec4f(0.0); }
+  let deep = clamp(q.s.z * 0.5 + 0.5 - abs(dot(d, ax) - q.a.z), 0.0, min(1.0, q.s.z));
+  let turn = atan2(p.y, p.x + 1e-6) - T.road / q.c.w; let g = turn - 1.2566371 * round(turn / 1.2566371);
+  let spoke = clamp(q.s.y + 0.5 - abs(R * sin(g)), 0.0, min(1.0, 2.0 * q.s.y));
+  return vec4f(cross(ax, d) * (-${U0} / q.c.w), min(0.85, deep * max(spoke, clamp(q.s.x + 0.5 - R, 0.0, 1.0))));
+}
+fn wheelAt(flag: u32) -> u32 {      // 0 for none
+  let kind = flag & 7u;
+  if (kind == ${FLUID}u) { return flag >> 3u; }
+  if (kind == ${SKIN}u) { return u32(skin[flag >> 3u].spin.w); }
+  return 0u;
+}
+`;
+
+const STEP = (grip, hub) => COMMON + WALLFN + (hub ? METAL(5, 6) : '') + `
 @group(0) @binding(4) var<storage, read> skin: array<Skin>;
 @group(0) @binding(0) var<storage, read> A: array<f32>;
 @group(0) @binding(1) var<storage, read_write> B: array<f32>;
@@ -384,7 +411,7 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     ${DIRS.slice(1).map((d, k) => `if (dot(sk.n, ${vec(d)}) > 0.02 && (flags[c - (${off(d)})] & 7u) == ${SOLID}u) { S -= 2.0 * (f${OPP(k + 1)} - ${W(k + 1)} * r) * ${vec(d)}; }`).join('\n    ')} }
     let give = slide(us, S, sk, rs, P.nu);
     ${DIRS.slice(1).map((d, k) => `f${k + 1} += ${3 * W(k + 1)} * (${dot(d, 'give')});`).join(' ')}
-    if (dot(sk.spin, sk.spin) > 0.0) {      // a turning wheel throws it back with some of its own speed
+    if (dot(sk.spin.xyz, sk.spin.xyz) > 0.0) {      // a turning wheel throws it back with some of its own speed
       var v = sk.spin.xyz; var a = vec3f(0.0);
       ${DIRS.slice(1).map((d, k) => `if ((flags[c - (${off(d)})] & 7u) == ${SOLID}u) { a += ${W(k + 1)} * ${vec(d)}; }`).join('\n      ')}
       v -= a * dot(v, a) / max(dot(a, a), 1e-9);      // along the steps of the grid, never into or out of them
@@ -417,9 +444,16 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     if (d[1] * d[2]) t.push(`${2 * d[1] * d[2]}.0 * syz`);
     return `B[${i} * N + c] = q${i} + k * ${W(i) * 4.5} * (${t.join(' + ') || '0.0'} - tr);`;
   }).join('\n  ')}
+  ${hub ? `let on = wheelAt(flags[c]);
+  if (on > 0u) {      // spokes and hub
+    let m = metal(vec3f(g), on - 1u); let w = mix(u, m.xyz, m.w); let ww = 1.5 * dot(w, w);
+    if (m.w > 0.0) {
+      ${DIRS.map((d, i) => `{ let h = ${dot(d, 'w')}; B[${i} * N + c] += ${W(i)} * rho * (3.0 * (h - e${i}) + 4.5 * (h * h - e${i} * e${i}) - ww + uu); }`).join('\n      ')}
+    }
+  }` : ''}
 }`;
 
-const FIELD = grip => COMMON + WALLFN + `
+const FIELD = (grip, hub) => COMMON + WALLFN + (hub ? METAL(6, 7) : '') + `
 @group(0) @binding(5) var<storage, read> skin: array<Skin>;
 @group(0) @binding(0) var<storage, read> A: array<f32>;
 @group(0) @binding(1) var<storage, read_write> V: array<vec4f>;
@@ -436,6 +470,11 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   ${DIRS.map((_, i) => `let f${i} = A[${i} * N + c];`).join(' ')}
   ${MOMENTS}
   V[c] = vec4f(u, r);
+  ${hub ? `let on = wheelAt(flags[c]);
+  if (on > 0u) {               // push on the spokes: what it takes to hold the air to their speed
+    let m = metal(vec3f(g), on - 1u); let F = rho * m.w / (1.0 - m.w) * (u - m.xyz);
+    atomicAdd(&force[0], i32(F.x * 1e6)); atomicAdd(&force[1], i32(F.y * 1e6)); atomicAdd(&force[2], i32(F.z * 1e6));
+  }` : ''}
   if (kind == ${SKIN}u) {      // push of the air on the model: pressure, then friction
     let sk = skin[flags[c] >> 3u]; let s = i32(sk.to);
     var a = vec3f(0.0);
@@ -549,10 +588,9 @@ struct R { @builtin(position) p: vec4f, @location(0) w: vec3f, @location(1) q: v
   var n = normalize(cross(dpdx(m.w), dpdy(m.w)));
   if (dot(n, C.eye.xyz - m.w) < 0.0) { n = -n; }
   let l = 0.42 + 0.4 * max(0.0, dot(n, normalize(vec3f(-3.0, -4.0, 6.0)))) + 0.18 * max(0.0, n.z);
-  let r = length(m.q.xy); let s = abs(fract(atan2(m.q.y, m.q.x) / 6.2831853 * 5.0) - 0.5);      // five spokes
-  var tone = 0.38;
-  if (m.k.y < 0.5) { tone = 1.0; } else if (r < 0.7 && (r > 0.62 || r < 0.16 || s * r < 0.09)) { tone = 0.95; } else if (r < 0.7) { tone = 0.2; }
-  return vec4f(C.base.rgb * l * tone, 1.0);
+  var col = C.base.rgb * l;
+  if (m.k.y > 0.0) { col = select(vec3f(0.94, 0.95, 0.97) * (0.25 + 0.75 * l), col * 0.34, length(m.q.xy) > m.k.y * 1.01); }      // bright metal, dark rubber
+  return vec4f(col, 1.0);
 }
 @fragment fn roadF(m: M) -> @location(0) vec4f {
   let s = C.base.w; let q = m.w.xy / s; let d = abs(fract(q - 0.5) - 0.5) / fwidth(q);
@@ -636,6 +674,21 @@ export class Live {
     this.frontal = seen.reduce((a, b) => a + b, 0);
     if (!this.frontal) throw new Error('This model is too thin for the live view.');
 
+    // Cells the spokes sweep through. They stay air, but remember which wheel they're in
+    const hubs = (scene.wheels || []).map((w, k) => ({ ...w, k, S: spokes(w) })).filter(w => w.rim > 0).slice(0, 8);
+    const shape = new Float32Array(96), cell = (q, k) => (q - lay.origin[k]) / lay.dx;
+    for (const { c, axis, r, w: wide, k, S: m } of hubs) {
+      const C = c.map(cell), R = m.bore / lay.dx, far = Math.ceil(r / lay.dx);
+      shape.set([...C, r / lay.dx, axis[0], axis[1], m.at / lay.dx, R, m.hub / lay.dx, m.half / lay.dx, m.thick / lay.dx, 0], k * 12);
+      for (let z = Math.max(0, Math.round(C[2]) - far); z <= Math.round(C[2]) + far; z++) for (let y = Math.max(0, Math.round(C[1]) - far); y <= Math.min(ny - 1, Math.round(C[1]) + far); y++) for (let x = Math.round(C[0]) - far; x <= Math.round(C[0]) + far; x++) {
+        const v = [x - C[0], y - C[1], z - C[2]], h = v[0] * axis[0] + v[1] * axis[1], i = x + nx * (y + ny * z);
+        if (Math.abs(h) > wide / lay.dx / 2 || Math.hypot(v[0] - h * axis[0], v[1] - h * axis[1], v[2]) > R + 0.5) continue;
+        if (flags[i] === FLUID) flags[i] = FLUID | (k + 1) << 3;
+        else if ((flags[i] & 7) === SKIN) near[(flags[i] >> 3) * 16 + 15] = k + 1;
+      }
+    }
+    const hub = hubs.length > 0;
+
     const buf = (size, usage) => d.createBuffer({ size, usage });
     const S = GPUBufferUsage.STORAGE, C = GPUBufferUsage.COPY_DST, U = GPUBufferUsage.UNIFORM;
     const fill = (b, data) => d.queue.writeBuffer(b, 0, data);
@@ -670,12 +723,16 @@ export class Live {
       const module = d.createShaderModule({ code });
       return d.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } });
     };
-    [this.step, this.field, this.move] = await Promise.all([STEP(this.grip), FIELD(this.grip), MOVE].map(compute));
+    [this.step, this.field, this.move] = await Promise.all([STEP(this.grip, hub), FIELD(this.grip, hub), MOVE].map(compute));
     const bind = (p, list) => d.createBindGroup({ layout: p.getBindGroupLayout(0),
-      entries: list.map((x, i) => ({ binding: i, resource: { buffer: x } })) });
+      entries: list.map((x, i) => ({ binding: i, resource: x.buffer ? x : { buffer: x } })) });
     const [A, B] = this.f;
-    this.stepG = [bind(this.step, [A, B, flagB, this.params, skin]), bind(this.step, [B, A, flagB, this.params, skin])];
-    this.fieldG = [A, B].map(x => bind(this.field, [x, vel, flagB, this.params, this.force, skin]));
+    // Each step within a batch has its own wheel angle, and the last slot is where they end up
+    const wheelB = hub && buf(384, U | C), at = k => hub ? [wheelB, { buffer: this.turn, offset: k * 256, size: 16 }] : [];
+    this.turn = hub ? buf((TURNS + 1) * 256, U | C) : null;
+    if (hub) fill(wheelB, shape);
+    this.stepG = [[A, B], [B, A]].map(ab => Array.from({ length: hub ? TURNS : 1 }, (_, k) => bind(this.step, [...ab, flagB, this.params, skin, ...at(k)])));
+    this.fieldG = [A, B].map(x => bind(this.field, [x, vel, flagB, this.params, this.force, skin, ...at(TURNS)]));
     this.moveG = bind(this.move, [this.parts, vel, flagB, this.params, this.score]);
     this.side = 0;
     await this.buildDrawing();
@@ -706,8 +763,12 @@ export class Live {
       for (let i = t; i < t + 3; i++) {
         const q = scene.idx[i] * 3;
         if (!w) flat.push(scene.pos[q], scene.pos[q + 1], scene.pos[q + 2]);
-        else turning.push(scene.pos[q], scene.pos[q + 1], scene.pos[q + 2], ...w.c, w.axis[0], w.axis[1], w.r, scene.own ? 0 : 1);
+        else turning.push(scene.pos[q], scene.pos[q + 1], scene.pos[q + 2], ...w.c, w.axis[0], w.axis[1], w.r, w.rim / w.r);
       }
+    }
+    for (const w of scene.wheels || []) if (w.rim > 0) {
+      const { pos, idx } = wheelMesh(w).metal;
+      for (const i of idx) turning.push(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], ...w.c, w.axis[0], w.axis[1], w.r, w.rim / w.r);
     }
     this.wheelN = turning.length / 10;
     if (this.wheelN) {
@@ -760,11 +821,16 @@ export class Live {
     f[14] = this.nu * U0 / (this.speed * this.lay.dx);        // real air's viscosity, in cells and steps
     d.queue.writeBuffer(this.params, 0, p);
     d.queue.writeBuffer(this.force, 0, new Int32Array(4));
+    if (this.turn) {
+      const road = new Float32Array((TURNS + 1) * 64);
+      for (let k = 0; k <= TURNS; k++) road[k * 64] = (this.time + (k < TURNS ? k + 1 : steps)) * U0;
+      d.queue.writeBuffer(this.turn, 0, road);
+    }
     const wg = [Math.ceil(nx / 8), Math.ceil(ny / 8), Math.ceil(nz / 4)];
     const c = enc.beginComputePass();
     c.setPipeline(this.step);
     for (let i = 0; i < steps; i++) {
-      c.setBindGroup(0, this.stepG[this.side]);
+      c.setBindGroup(0, this.stepG[this.side][this.turn ? i % TURNS : 0]);
       c.dispatchWorkgroups(...wg);
       this.side ^= 1;
     }

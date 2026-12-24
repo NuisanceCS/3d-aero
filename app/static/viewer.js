@@ -7,6 +7,7 @@ import { LineMaterial } from '/vendor/lines/LineMaterial.js';
 import { Arranger } from '/arrange.js';
 import { guess } from '/orient.js';
 import { guessWheels, placeWheels, wheelMesh, ownerOf } from '/wheels.js';
+import { WheelDrag } from '/wheeldrag.js';
 
 const dark = matchMedia('(prefers-color-scheme: dark)');
 const still = matchMedia('(prefers-reduced-motion: reduce)');
@@ -193,31 +194,40 @@ export function fitWheels(rot, scale, own) {
   return { ...guessWheels(p, model.idx, f.size, own), length: f.size[0] };
 }
 let wheels = null;       // { list, own } in world space
-export const wheelList = () => wheels?.list || null;
+export const wheelList = () => wheels?.list.map(({ grip, ...w }) => w) || null;
 function drawWheels() {
-  const dim = dark.matches;
+  const dim = dark.matches, blue = dim ? '#338ced' : '#1b64be';
   for (const w of wheels.list) {
     const turn = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(...w.axis));
     const add = (g, color, at = [0, 0, 0]) => {
-      const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color, roughness: 0.8 }));
+      const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color, roughness: 0.7 }));
       m.position.set(...at).applyQuaternion(turn).add(new THREE.Vector3(...w.c));
       m.quaternion.copy(turn);
       stage.add(m);
+      return m;
     };
+    // An unseen disc over the whole wheel, so it can be picked up anywhere, gaps between spokes included
+    w.grip = add(new THREE.CylinderGeometry(w.r * 1.04, w.r * 1.04, w.w, 32), blue);
+    w.grip.material.visible = false;
     if (wheels.own) {        // the model's own wheel: just show which part will spin
-      for (const s of [-1, 1]) add(new THREE.TorusGeometry(w.r * 1.03, w.r * 0.02, 8, 64).rotateX(Math.PI / 2), dim ? '#338ced' : '#1b64be', [0, s * w.w * 0.52, 0]);
+      for (const s of [-1, 1]) add(new THREE.TorusGeometry(w.r * 1.03, w.r * 0.02, 8, 64).rotateX(Math.PI / 2), blue, [0, s * w.w * 0.52, 0]);
       continue;
     }
-    const k = wheelMesh({ ...w, c: [0, 0, 0], axis: [0, 1, 0] }), g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(k.pos, 3)); g.setIndex(k.idx);
-    const flat = g.toNonIndexed(); flat.computeVertexNormals();
-    add(flat, dim ? '#3b3f43' : '#5d6266');
-    for (const s of [-1, 1]) {
-      add(new THREE.TorusGeometry(w.r * 0.66, w.r * 0.035, 8, 48).rotateX(Math.PI / 2), '#a4aab0', [0, s * w.w * 0.5, 0]);
-      for (let i = 0; i < 5; i++) add(new THREE.BoxGeometry(w.r * 0.62, w.w * 0.04, w.r * 0.13).translate(w.r * 0.31, 0, 0).rotateY(i * 0.4 * Math.PI), '#a4aab0', [0, s * w.w * 0.5, 0]);
+    const { tyre, metal } = wheelMesh({ ...w, c: [0, 0, 0], axis: [0, 1, 0] }), rubber = [];
+    for (let t = 0; t < tyre.idx.length; t += 3) {
+      const far = Math.max(...[0, 1, 2].map(k => Math.hypot(tyre.pos[tyre.idx[t + k] * 3], tyre.pos[tyre.idx[t + k] * 3 + 2])));
+      (far > w.rim * 1.002 ? rubber : metal.idx).push(...[0, 1, 2].map(k => tyre.idx[t + k] + (far > w.rim * 1.002 ? 0 : metal.pos.length / 3)));
+    }
+    for (const [pos, idx, color] of [[tyre.pos, rubber, dim ? '#2f3235' : '#4a4e52'], [[...metal.pos, ...tyre.pos], metal.idx, '#b4bac0']]) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx);
+      add(creased(g.attributes.position.array, g.index.array), color);
     }
   }
 }
+const wheelDrag = new WheelDrag({ host: canvas.parentElement, canvas, camera, controls, wheels: () => live ? null : wheels?.list, body: () => body });
+/** Let wheels be dragged. fn gets (start, axle, metres along the car, metres inwards) and answers what to say about it. */
+export const onWheels = fn => { wheelDrag.moved = fn; };
 export function showModel({ rot, scale, onGround, gap, wheel }, refit) {
   clear();
   const m = measure(rot);
@@ -243,7 +253,7 @@ export function showModel({ rot, scale, onGround, gap, wheel }, refit) {
   wheels = null;
   if (wheel && onGround) {
     const f = carFrame(wheel.rot, scale), at = p => new THREE.Vector3(...f.back(p)).applyMatrix4(M).toArray();
-    wheels = { list: placeWheels(wheel, f.size, at, wheel.yaw), own: wheel.own };
+    wheels = { list: placeWheels(wheel, at, wheel.yaw), own: wheel.own };
     drawWheels();
     if (!wheel.own) for (const w of wheels.list) box.expandByPoint(new THREE.Vector3(w.c[0] - w.r, w.c[1], 0)).expandByPoint(new THREE.Vector3(w.c[0] + w.r, w.c[1], 2 * w.r));
   }
@@ -276,7 +286,7 @@ export function liveScene() {
     const n = model.idx.length / 3, P = i => [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
     if (wheels.own) owner = Int8Array.from({ length: n }, (_, t) => ownerOf(wheels.list, [P(idx[t * 3]), P(idx[t * 3 + 1]), P(idx[t * 3 + 2])]));
     else {
-      const ps = [...wheels.list.map(wheelMesh)], own = [];
+      const ps = wheels.list.map(w => wheelMesh(w).tyre), own = [];       // the live view turns the spokes itself
       let at = pos.length / 3;
       all = new Float32Array(pos.length + ps.reduce((s, w) => s + w.pos.length, 0)); all.set(pos);
       idx = new Uint32Array(model.idx.length + ps.reduce((s, w) => s + w.idx.length, 0)); idx.set(model.idx);
@@ -289,7 +299,7 @@ export function liveScene() {
       owner = new Int8Array(n + own.length).fill(-1); owner.set(own, n);
     }
   }
-  return { pos: all, idx, sealed: model.sealed, ground: placed.ground, wheels: wheels?.list, own: wheels?.own, owner,
+  return { pos: all, idx, sealed: model.sealed, ground: placed.ground, wheels: wheelList(), own: wheels?.own, owner,
     box: { min: placed.box.min.toArray(), max: placed.box.max.toArray() } };
 }
 export function setLive(sim, speed) { live = sim; if (speed) liveSpeed = speed; }
@@ -437,6 +447,7 @@ renderer.setAnimationLoop(t => {
     if (w.t === 1) tween = null;
   }
   arranger.frame(!!tween);
+  wheelDrag.frame();
   if (floor) for (const p of floor.parts) p.visible = camera.position.z > floor.z;
   renderer.render(scene, camera);
 });

@@ -153,7 +153,30 @@ def duct():
     check("open pipe stays open, volume", g.volume(v, f), np.pi * (144 - 64) * 200, 0.04)
 
 
-GROUPS = [direct, wrap, holes, mixed, shell, plate, formats, floor, panels, duct]
+def within(tri, p):
+    """True if a closed surface goes all the way round a point (its solid angle there is a full sphere)."""
+    a, b, c = (tri[:, k] - p for k in range(3))
+    A, B, C = (np.linalg.norm(x, axis=1) for x in (a, b, c))
+    top = (a * np.cross(b, c)).sum(1)
+    low = A * B * C + (a * b).sum(1) * C + (b * c).sum(1) * A + (c * a).sum(1) * B
+    return abs(2 * np.arctan2(top, low).sum()) > 2 * np.pi
+
+
+def inside():
+    """Points for the drag test to keep air away from: behind thin seams, but never behind a real opening."""
+    import samples
+    car = samples.car()
+    gap = np.concatenate([(lambda t: t.reshape(-1, 3).mean(0) + (t - t.reshape(-1, 3).mean(0)) * 0.997)(car.triangles[k]) for k in car.facets])
+    v, f = g.index_mesh(gap, 1e-9)
+    q = g.hollows(v, f)
+    truth("inside of a loose-panel car is found", len(q) >= 1 and all(within(car.triangles, p) for p in q))
+    q = g.hollows(v, f, half=True)
+    truth("  and on the simulated side when halved", len(q) >= 1 and all(p[1] > 0 for p in q))
+    up = box.triangles[box.face_normals[:, 2] > -0.5]          # box without a bottom
+    truth("a missing underside stays open", g.hollows(*g.index_mesh(up, 1e-9)) == [])
+
+
+GROUPS = [direct, wrap, holes, mixed, shell, plate, formats, floor, panels, duct, inside]
 want = sys.argv[1:]          # run only the named groups, or all of them
 for fn in GROUPS:
     if not want or fn.__name__ in want:

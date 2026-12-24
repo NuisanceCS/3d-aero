@@ -158,13 +158,15 @@ def clean_wheels(d):
     for w in (d.get("wheels") or [])[:8]:
         try:
             c, a = [float(x) for x in w["c"]], [float(x) for x in w["axis"]]
-            r, t = float(w["r"]), float(w["w"])
+            r, t, rim = float(w["r"]), float(w["w"]), float(w.get("rim") or 0)
         except (KeyError, TypeError, ValueError):
             raise Bad("The wheel sizes don't make sense.")
-        if len(c) != 3 or len(a) != 3 or not np.isfinite([*c, *a, r, t]).all() or not (1e-4 < r < 100 and 1e-4 < t < 100) \
+        if len(c) != 3 or len(a) != 3 or not np.isfinite([*c, *a, r, t, rim]).all() or not (1e-4 < r < 100 and 1e-4 < t < 100) \
                 or max(map(abs, c)) > 1e4 or abs(np.hypot(a[0], a[1]) - 1) > 1e-3 or a[2]:
             raise Bad("The wheel sizes don't make sense.")
-        out.append(dict(c=c, axis=a, r=r, w=t))
+        if rim and not 0.2 * r < rim < 0.97 * r:
+            raise Bad("The tire doesn't fit on that wheel size.")
+        out.append(dict(c=c, axis=a, r=r, w=t, rim=rim, side=1 if float(w.get("side") or 1) > 0 else -1))
     return out
 
 

@@ -6,19 +6,21 @@ A wind tunnel for 3D models that runs on this PC. Double-click the **Air Drag** 
 
 1. Drop in a model (STL, OBJ, STEP, 3MF, GLB, PLY, OFF). Its own surface is kept as it is, including game models made of loose panels. Gaps too small for the wind to notice don't matter. To close real openings, tick **Fill openings when adding a model**, or look under **Fix this model** afterwards.
 2. Check which way it faces. The app guesses, then you can drag the rings to turn it, click a ring's label for a quarter turn, or press **Set front** or **Set top** and click that side. Hold Shift while dragging to turn freely instead of in 15° steps. Pick car, plane or other on the left.
-3. For a car, choose its wheels. **Add wheels** puts four in the arches and sets the ride height so the tyres touch the road; change the sizes if they don't look right. **Has wheels** finds the wheels already in the model. Both kinds spin at road speed, in Play wind and in Measure drag.
+3. For a car, choose its wheels. **Add wheels** centers four in the arches and sets the ride height so the tires touch the road. Pick the wheel size in inches, then a tire size sold for it, like 205/45 R17. Drag a wheel in the view to move it: along the car, or in and out. The other side always matches, and front and rear move together unless you untick that. **Has wheels** finds the wheels already in the model. Both kinds spin at road speed, in Play wind and in Measure drag.
 4. Check the size and set the wind speed.
 5. Set the air density if you want something other than sea level. Thinner air means less drag.
 6. Press **Play wind** to watch the air flow around the model live. Particles turn orange and red as the air loses energy, which is where drag comes from. The **Undisturbed air** slider fades out air the model isn't affecting. A few scout particles go first, then most of the rest are sent where the scouts lost energy, so the crowd shows where the drag is, not where there's more air. The **Particles** slider sets how many there are.
-7. Press **Measure drag** to get the numbers. This takes a few minutes, or longer for a hollow game model on wheels, because the air inside it is worked out too.
+7. Press **Measure drag** to get the numbers. This takes a few minutes.
 8. Tick two or more tests to compare them.
 
 ## Good to know
 
-- **Play wind** runs a coarse simulation on the graphics card. It's for seeing the flow, not for numbers. On cars it reads about 25 to 30% more drag than Measure drag (checked on one game model and one simple car). On round shapes air still breaks away too early. On planes the flow and lift are roughly right, but the live view can't work out their drag. It plays in slow motion, because the graphics card can't work the air out any faster.
+- **Play wind** runs a coarse simulation on the graphics card. It's for seeing the flow, not for numbers. On cars its drag has come out between 10% below and 30% above Measure drag (checked on one game model and one simple car), and it exaggerates small changes such as different wheels. On round shapes air still breaks away too early. On planes the flow and lift are roughly right, but the live view can't work out their drag. It plays in slow motion, because the graphics card can't work the air out any faster.
 - Compare designs at the same quality setting. Differences between designs are more reliable than any single number.
 - The air is treated as fully turbulent and incompressible, so results are weakest for small, slow models and for wings near stall. Speeds are capped at 100 m/s (224 mph).
-- Added wheels are plain solid discs. Real spokes let some air through. Nothing flows through radiators or engines unless the model has open ducts.
+- A car going straight can still show some side force, because the air behind it settles to one side. On the road it swaps sides and averages out, so ignore it unless you set a side wind.
+- Game models are shells of loose panels. Measure drag keeps air from creeping in through gaps up to about 1% of the model's length, without changing the model. Bigger openings let air in.
+- Added wheels are hollow, with five spokes that really turn, so air goes through them. There are no brakes behind them. With **Has wheels**, Play wind doesn't turn the spokes, but Measure drag does. Nothing flows through radiators or engines unless the model has open ducts.
 
 ## Folders
 

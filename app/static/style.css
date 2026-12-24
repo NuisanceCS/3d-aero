@@ -49,6 +49,7 @@ button:disabled { opacity: .5; cursor: default; }
 input[type=number], input:not([type]), select {
   background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; min-width: 0;
 }
+#wheelTag { position: absolute; z-index: 3; pointer-events: none; transform: translate(14px, 14px); padding: 4px 8px; border-radius: 6px; background: var(--ink); color: var(--panel); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .field { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 8px 0; }
 .field select { width: 116px; }
 .field select.mid { width: 150px; }
@@ -67,7 +68,7 @@ button.wide { width: 100%; font-weight: 600; margin-bottom: 4px; }
 button[aria-pressed=true]:not(.seg *) { background: var(--sel); border-color: var(--accent); }
 input[type=range] { width: 100%; margin: 0 0 6px; accent-color: var(--accent); }
 .seg { display: flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; background: var(--panel); }
-.seg button { flex: 1; border: 0; border-radius: 0; padding: 6px 10px; white-space: nowrap; }
+.seg button { flex: 1 1 auto; border: 0; border-radius: 0; padding: 6px 5px; white-space: nowrap; }
 .seg button + button { border-left: 1px solid var(--line); }
 .seg button[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .seg + .hint { margin-top: 8px; }

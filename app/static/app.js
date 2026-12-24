@@ -1,5 +1,6 @@
 import * as V from '/viewer.js';
 import { Live, supported } from '/live.js';
+import { RIMS, tyresFor, tyreTall, pickTyre } from '/wheels.js';
 
 const $ = id => document.getElementById(id);
 const api = async (path, opt = {}) => {
@@ -42,20 +43,63 @@ function rotation(tilt = true) {
 const grounded = () => kind === 'car';
 const speedMs = () => n('speed') * parseFloat($('speedUnit').value);
 
-let wheelMode = 'none', wheelSure = true;
-const WHEEL = { none: 'Nothing spins.', add: 'Four wheels that spin at road speed.', own: 'The ringed parts of your model spin at road speed.' };
-const WHEELS = ['whD', 'whW', 'whF', 'whR', 'whI'];
-/** Wheel sizes for the viewer, in metres, with axles measured from the middle of the car. */
+let wheelMode = 'none', wheels = null;     // wheels: sizes and places, in the car's own frame and metres
+const WHEEL = { none: 'Nothing spins.', add: 'Four hollow wheels that spin at road speed.', own: 'The ringed parts of your model spin at road speed.' };
+const FLUSH = 0.008;                       // tyres sit this far inside the edge of the arch
+/** Wheel sizes and places for the viewer. */
 function wheelSpec() {
-  if (wheelMode === 'none' || !grounded()) return null;
-  const half = V.measure(rotation(false)).size[0] * scale / 2, [d, width, front, rear, inset] = WHEELS.map(k => n(k) / 1000);
-  return d > 0 && width > 0 ? { d, width, front: front - half, rear: rear - half, inset, rot: rotation(false), yaw: rad(n('yaw')), own: wheelMode === 'own' } : null;
+  if (!wheels || wheelMode === 'none' || !grounded()) return null;
+  const own = wheelMode === 'own', d = own ? wheels.d : tyreTall(wheels.rim, wheels.tyre, wheels.side), width = own ? wheels.width : wheels.tyre / 1000;
+  return { ...wheels, d, width, rim: own ? 0 : wheels.rim, rot: rotation(false), yaw: rad(n('yaw')), own };
 }
-function fitWheels() {
-  const g = V.fitWheels(rotation(false), scale, wheelMode === 'own'), mm = x => Math.round(x * 1000);
-  wheelSure = g.sure;
-  [g.d, g.width, g.front + g.length / 2, g.rear + g.length / 2, g.inset].forEach((x, k) => { $(WHEELS[k]).value = mm(x); });
-  if (wheelMode === 'add') $('gap').value = mm(g.lift);
+/** Find where the wheels go. keep: leave the chosen tyre alone. */
+function fitWheels(keep) {
+  const own = wheelMode === 'own', g = V.fitWheels(rotation(false), scale, own), was = wheels;
+  wheels = { ...g, inset: own ? 0 : FLUSH, fit: { front: g.front, rear: g.rear, inset: own ? 0 : FLUSH } };
+  if (!own) Object.assign(wheels, keep && was?.rim ? { rim: was.rim, tyre: was.tyre, side: was.side, custom: was.custom } : pickTyre(g.d, g.width), { miss: 0 });
+  seat();
+}
+/** Ride height that puts the tyres on the road and the axles in the middle of the arches. */
+function seat() {
+  if (wheelMode === 'add') $('gap').value = Math.max(0, Math.round((wheelSpec().d / 2 - wheels.z) * 1000));
+}
+/** Wheels dragged in the view: by so much along the car (axle 0 front, 1 rear) and inwards. */
+function moveWheels(start, axle, along, inward) {
+  if (!start) return { ...wheels };
+  const F = start.fit, snap = (x, to) => Math.abs(x - to) < 0.012 * start.length ? to : x;
+  if (along != null) {
+    const k = axle ? 'rear' : 'front', to = snap(start[k] + along, F[k]), by = to - start[k];
+    wheels.front = start.front + ($('whLink').checked || !axle ? by : 0);
+    wheels.rear = start.rear + ($('whLink').checked || axle ? by : 0);
+  } else wheels.inset = snap(start.inset + inward, F.inset);
+  syncWheels(); preview(false); remember();
+  const at = Math.abs((axle ? wheels.rear - F.rear : wheels.front - F.front)), mm = x => Math.round(Math.abs(x) * 1000);
+  if (along == null) return wheels.inset === F.inset ? 'Level with the bodywork' : wheels.inset > F.inset ? `${mm(wheels.inset)} mm sunk in` : `${mm(wheels.inset - F.inset)} mm further out`;
+  return wheels.sure && at < 1e-6 ? 'Centered in the arch' : `Wheelbase ${mm(wheels.rear - wheels.front)} mm`;
+}
+function wheelTrouble() {
+  if (wheelMode === 'none' || !wheels) return '';
+  if (!wheels.sure) return ' I couldn\'t find where they go, so drag them into place.';
+  const d = wheelSpec().d;
+  if (wheelMode === 'add' && (d > 2.02 * wheels.arch || d < 1.45 * wheels.arch)) return d > 2 * wheels.arch ? ' This tire is too big for the arches.' : ' This tire is small for the arches. If no size fits, check the car\'s size below.';
+  return '';
+}
+function syncWheels() {
+  if (!wheels) return;
+  const own = wheelMode === 'own', mm = x => Math.round(x * 1000), put = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; };
+  $('tyreOpts').hidden = $('whIn').hidden = own; $('ownOpts').hidden = !own;
+  $('whHint').textContent = `Drag a ${own ? 'ring' : 'wheel'} to move it. The other side always matches.`;
+  $('whFit').textContent = own ? 'Find the wheels again' : 'Center in the arches';
+  put('whB', mm(wheels.rear - wheels.front)); put('whI', mm(wheels.inset));
+  $('wheelNote').textContent = WHEEL[wheelMode] + wheelTrouble();
+  if (own) { put('whOD', mm(wheels.d)); put('whOW', mm(wheels.width)); return; }
+  if (!$('whRim').length) $('whRim').replaceChildren(...RIMS.map(r => new Option(`${r} in`, r)));
+  $('whRim').value = wheels.rim;
+  const is = `${wheels.tyre}/${wheels.side}`, list = tyresFor(wheels.rim).map(t => t.join('/'));
+  $('whTyre').replaceChildren(...list.map(t => new Option(`${t} R${wheels.rim}`, t)), new Option('Other…', 'own'));
+  $('whTyre').value = wheels.custom || !list.includes(is) ? 'own' : is;
+  $('tyreOwn').hidden = $('whTyre').value !== 'own';
+  put('whTW', wheels.tyre); put('whTS', wheels.side);
 }
 const KIND = {
   car: 'Sits on a road.',
@@ -77,7 +121,8 @@ function syncPanel() {
   $('groundOpts').hidden = !grounded();
   $('wingRow').hidden = kind !== 'plane';
   $('wheelSec').hidden = !grounded(); $('wheelOpts').hidden = wheelMode === 'none';
-  press('wheels', wheelMode); $('wheelNote').textContent = WHEEL[wheelMode] + (wheelMode !== 'none' && !wheelSure ? ' I couldn\'t find where they go, so check these.' : '');
+  syncWheels();
+  press('wheels', wheelMode); $('wheelNote').textContent = WHEEL[wheelMode] + wheelTrouble();
   $('pitchName').textContent = kind === 'plane' ? 'Angle of attack' : 'Nose up';
 }
 const lenUnit = () => parseFloat($('lenUnit').value);
@@ -95,6 +140,7 @@ function preview(refit) {
   stopLive();
   shown = null;
   V.showModel({ rot: rotation(!arranging), scale, onGround: grounded(), gap: n('gap') / 1000, wheel: arranging ? null : wheelSpec() }, refit);
+  V.onWheels(arranging || !wheels ? null : moveWheels);
   $('modes').hidden = $('legend').hidden = true;
 }
 function suggestName() {
@@ -125,7 +171,10 @@ function setArranging(on, show = true) {
   $('position').setAttribute('aria-pressed', on);
   $('position').textContent = on ? 'Done positioning' : 'Position model';
   picking(null);
-  if (!on && changed) remember();
+  if (!on && changed) {
+    if (past.length && wheels) { fitWheels(true); syncPanel(); }      // the car was turned, so its arches moved
+    remember();
+  }
   if (show && changed) { preview(true); render(); }
 }
 function picking(what) {
@@ -178,12 +227,30 @@ $('wheels').onclick = e => {
   const v = e.target.dataset.v;
   if (!v || v === wheelMode) return;
   if (v === 'none' && wheelMode === 'add') $('gap').value = 0;
-  wheelMode = v;
+  wheelMode = v; wheels = null;
   if (v !== 'none') fitWheels();
   syncPanel(); preview(false); remember();
 };
-$('whFit').onclick = () => { fitWheels(); syncPanel(); preview(false); remember(); };
-for (const k of WHEELS) $(k).oninput = () => preview(false);
+$('whFit').onclick = () => { fitWheels(true); syncPanel(); preview(false); remember(); };
+$('whRim').onchange = () => {
+  // A different wheel keeps the tyre as close as it can to the same height, the way people really swap them
+  const d = wheelSpec().d;
+  Object.assign(wheels, pickTyre(d, wheels.tyre / 1000, +$('whRim').value), { custom: false });
+  seat(); syncWheels(); preview(false);
+};
+$('whTyre').onchange = () => {
+  const v = $('whTyre').value;
+  wheels.custom = v === 'own';
+  if (!wheels.custom) [wheels.tyre, wheels.side] = v.split('/').map(Number);
+  seat(); syncWheels(); preview(false);
+};
+for (const [id, k] of [['whTW', 'tyre'], ['whTS', 'side']]) $(id).onchange = () => { if (n(id) > 0) { wheels[k] = n(id); seat(); } syncWheels(); preview(false); };
+for (const [id, k] of [['whOD', 'd'], ['whOW', 'width']]) $(id).oninput = () => { if (n(id) > 0) { wheels[k] = n(id) / 1000; preview(false); } };
+$('whB').oninput = () => {
+  const b = n('whB') / 1000, c = (wheels.front + wheels.rear) / 2;
+  if (b > 0) { wheels.front = c - b / 2; wheels.rear = c + b / 2; preview(false); }
+};
+$('whI').oninput = () => { wheels.inset = n('whI') / 1000; preview(false); };
 $('air').onchange = () => { if ($('air').value === 'custom') $('rho').focus(); else $('rho').value = $('air').value; };
 $('rho').oninput = syncAir;
 function syncAir() { $('air').value = [...$('air').options].find(o => +o.value === n('rho'))?.value || 'custom'; }
@@ -201,16 +268,17 @@ $('lenUnit').onchange = () => syncSize();
 for (const id of ['speed', 'speedUnit']) $(id).addEventListener('input', suggestName);
 $('unit').onchange = () => {
   if ($('unit').value === 'custom') return $('len').focus();
-  scale = parseFloat($('unit').value); syncSize(); preview(true);
+  scale = parseFloat($('unit').value); syncSize(); resized();
 };
-$('len').onchange = () => { syncSize(true); preview(true); };
+$('len').onchange = () => { syncSize(true); resized(); };
+function resized() { if (wheels) { fitWheels(); syncPanel(); } preview(true); }
 $('name').oninput = () => { nameTouched = $('name').value.trim() !== ''; };
 
 // Each model's setup is remembered on this PC
-const KEEP = ['pitch', 'yaw', 'gap', 'speed', 'speedUnit', 'wing', 'lenUnit', 'rho', ...WHEELS];
+const KEEP = ['pitch', 'yaw', 'gap', 'speed', 'speedUnit', 'wing', 'lenUnit', 'rho'];
 function remember() {
   if (!modelId || modelVer == null) return;
-  const o = { kind, base, scale, wheelMode };
+  const o = { kind, base, scale, wheelMode, wheels };
   for (const k of KEEP) o[k] = $(k).value;
   localStorage.setItem('setup-' + modelId, JSON.stringify(o));
 }
@@ -260,7 +328,7 @@ function selectModel(id) {
     setArranging(false, false);
     base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]; guessed = null;
     $('pitch').value = $('yaw').value = $('pitchSlide').value = $('yawSlide').value = 0;
-    nameTouched = false; modelVer = null; wheelMode = 'none'; $('gap').value = 0;
+    nameTouched = false; modelVer = null; wheelMode = 'none'; wheels = null; $('gap').value = 0;
     showFix(state.models.find(x => x.id === id)?.options || {});
   } else if (modelVer != null) { runId = null; preview(true); }
   modelId = id; runId = null;
@@ -281,10 +349,11 @@ async function loadModel() {
     if (first) {
       scale = m.report.unit;
       if (kept) {
-        ({ kind, base, scale, wheelMode = 'none' } = kept); wheelSure = true;
+        ({ kind, base, scale, wheelMode = 'none', wheels = null } = kept);
         for (const k of KEEP) if (kept[k] != null) $(k).value = kept[k];
         for (const k of ['pitch', 'yaw']) $(k + 'Slide').value = n(k);
         syncAir();
+        if (wheelMode !== 'none' && !wheels) fitWheels();       // saved before wheels had real sizes
       } else {
         guessed = V.guessPosition();
         base = guessed.rot;

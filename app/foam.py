@@ -75,21 +75,41 @@ def place(v, f, scale, rot, ground, clearance):
 
 
 def wheel_mesh(w):
-    """Closed mesh of one wheel. Same outline as wheelMesh in wheels.js."""
-    prof, n = [(0, -0.5), (0.9, -0.5), (1, -0.36), (1, 0.36), (0.9, 0.5), (0, 0.5)], 64
-    t = np.arange(n) / n * 2 * np.pi
-    c, (ax, ay, _), r = np.asarray(w["c"], float), w["axis"], w["r"]
-    v = np.concatenate([c + np.stack([ay * q * r * np.cos(t) + ax * h * w["w"],
-                                      -ax * q * r * np.cos(t) + ay * h * w["w"], q * r * np.sin(t)], 1) for q, h in prof])
-    a, b = np.arange(n), (np.arange(n) + 1) % n
-    f = []
-    for j in range(len(prof) - 1):
-        A, B, D, E = a + j * n, b + j * n, a + (j + 1) * n, b + (j + 1) * n
-        if j > 0:
-            f.append(np.stack([A, D, B], 1))
-        if j < len(prof) - 2:
-            f.append(np.stack([B, D, E], 1))
-    return geo.index_mesh(v[np.concatenate(f)], r * 1e-5)      # joins up the points at the hub
+    """One hollow wheel as closed solids: tyre with its barrel, hub, spokes. Same shape as wheelMesh in wheels.js."""
+    c, (ax, ay, _), r, W, rim, side = np.asarray(w["c"], float), w["axis"], w["r"], w["w"], w["rim"], w["side"]
+    t, bore = r - rim, rim - 0.012 * r / 0.31
+    hub, half, thick, reach, at = 0.24 * rim, 0.12 * rim, 0.17 * rim, rim + 0.1 * t, side * (0.44 * W - 0.15 * rim)
+    V, F, count = [], [], 0
+
+    def put(u, z, h):
+        nonlocal count
+        u, z, h = np.broadcast_arrays(np.asarray(u, float), z, h)
+        V.append(c + np.stack([ay * u + ax * h, -ax * u + ay * h, z], 1))
+        count += len(u)
+        return np.arange(count - len(u), count)
+
+    n = 64
+    a = np.arange(n) / n * 2 * np.pi
+    loop = [(bore, -.44), (rim, -.44), (rim + .25 * t, -.49), (rim + .6 * t, -.5), (r - .15 * t, -.46), (r, -.36),
+            (r, .36), (r - .15 * t, .46), (rim + .6 * t, .5), (rim + .25 * t, .49), (rim, .44), (bore, .44)]
+    rings = [put(q * np.cos(a), q * np.sin(a), h * W) for q, h in loop]
+    for A, E in zip(rings, rings[1:] + rings[:1]):
+        B, G = np.roll(A, -1), np.roll(E, -1)
+        F.extend([np.stack([A, E, B], 1), np.stack([B, E, G], 1)])
+
+    def slab(ring, deep):
+        ring = np.asarray(ring, float)
+        lo, hi = put(ring[:, 0], ring[:, 1], at - deep / 2), put(ring[:, 0], ring[:, 1], at + deep / 2)
+        lo2, hi2, m = np.roll(lo, -1), np.roll(hi, -1), len(ring)
+        F.extend([np.stack([lo, hi, lo2], 1), np.stack([lo2, hi, hi2], 1),
+                  np.stack([np.full(m - 2, lo[0]), lo[1:-1], lo[2:]], 1), np.stack([np.full(m - 2, hi[0]), hi[2:], hi[1:-1]], 1)])
+
+    k = np.arange(24) * np.pi / 12
+    slab(np.stack([hub * np.cos(k), hub * np.sin(k)], 1), thick * 1.5)
+    for k in range(5):
+        C, D = math.cos(k * 0.4 * math.pi), math.sin(k * 0.4 * math.pi)
+        slab([(C * u - D * z, D * u + C * z) for u, z in ((0.4 * hub, -half), (reach, -half), (reach, half), (0.4 * hub, half))], thick)
+    return np.concatenate(V), np.concatenate(F)
 
 
 def wheel_faces(v, f, w):
@@ -146,8 +166,8 @@ def is_symmetric(v, f):
     return bool(np.quantile(d, 0.995) < 0.002 * big and d.max() < 0.008 * big)
 
 
-def write_case(case: Path, v, f, p, speed, ground, moving, iters, cores, rho=RHO, wheels=(), part=None):
-    """part: which wheel each face belongs to, or -1 for the body."""
+def write_case(case: Path, v, f, p, speed, ground, moving, iters, cores, rho=RHO, wheels=(), part=None, inner=()):
+    """part: which wheel each face belongs to, or -1 for the body. inner: points inside the body that air mustn't reach."""
     for d in ("constant/triSurface", "system", "0.orig"):
         (case / d).mkdir(parents=True, exist_ok=True)
     part = np.full(len(f), -1) if part is None else part
@@ -192,12 +212,13 @@ castellatedMeshControls {{
   maxLoadUnbalance 0.1; nCellsBetweenLevels 3; resolveFeatureAngle 18;
   allowFreeStandingZoneFaces true;
   features ( {" ".join(f'{{ file "{m}.eMesh"; level {n}; }}' for m in names)} );
-  refinementSurfaces {{ {" ".join(f"{m} {{ level ({n} {n + 2}); patchInfo {{ type wall; }} }}" for m in names)} }}
+  refinementSurfaces {{ {" ".join(f"{m} {{ level ({n if m == 'body' else n + 2} {n + 2}); patchInfo {{ type wall; }} }}" for m in names)} }}
   refinementRegions {{
     near {{ mode inside; levels ((1e15 {max(1, n - 2)})); }}
     wake {{ mode inside; levels ((1e15 {max(1, n - 3)})); }}
   }}
   locationInMesh ({x0 + 0.37 * ds * 2 ** n} {y0 + 0.41 * ds * 2 ** n} {z1 - 0.43 * ds * 2 ** n});
+  {f"locationsOutsideMesh ({' '.join(_vec(q) for q in inner)}); useLeakClosure true;" if len(inner) else ""}
 }}
 snapControls {{ nSmoothPatch 3; tolerance 2.0; nSolveIter 50; nRelaxIter 5;
   nFeatureSnapIter 10; implicitFeatureSnap false; explicitFeatureSnap true; multiRegionFeatureSnap false; }}
@@ -221,6 +242,16 @@ mergeTolerance 1e-6;
 {m}.stl {{ extractionMethod extractFromSurface; includedAngle 145;
   extractFromSurfaceCoeffs {{ includedAngle 145; }} writeObj no; }}
 """ for m in names))
+    # Air inside a spinning rim is worked out in a frame that turns with the spokes, so they push it along
+    if wheels and moving:
+        zone = lambda q: 0.5 * (q["r"] + q["rim"]) if q["rim"] else 0.72 * q["r"]
+        end = lambda q, s: _vec(np.asarray(q["c"], float) + 0.5 * s * q["w"] * np.asarray(q["axis"], float))
+        w("system/topoSetDict", "dictionary", "actions (" + "".join(f"""
+{{ name rimSet{k}; type cellSet; action new; source cylinderToCell; p1 {end(q, -1)}; p2 {end(q, 1)}; radius {zone(q):.6g}; }}
+{{ name rim{k}; type cellZoneSet; action new; source setToCellZone; set rimSet{k}; }}""" for k, q in enumerate(wheels)) + "\n);\n")
+        w("constant/MRFProperties", "dictionary", "".join(f"""
+rim{k} {{ cellZone rim{k}; active yes; nonRotatingPatches (body); origin {_vec(q['c'])}; axis {_vec(q['axis'])}; omega {-speed / q['r']:.9g}; }}
+""" for k, q in enumerate(wheels)))
     w("system/decomposeParDict", "dictionary",
       f"numberOfSubdomains {cores}; method hierarchical;\n"
       f"coeffs {{ n ({max(1, cores // 2)} 1 {2 if cores > 1 else 1}); order xyz; }}\n")
@@ -549,6 +580,7 @@ class Run:
         f = self.f
         wheels, part, own = [dict(w) for w in P.get("wheels") or []], np.full(len(f), -1), bool(P.get("wheels_own"))
         half = is_symmetric(v, f) and float(P.get("yaw") or 0) == 0
+        inner = [] if geo.is_clean(v, f) else geo.hollows(v, f, half)
         if own:
             for k, w in enumerate(wheels):
                 part[wheel_faces(v, f, w)] = k
@@ -564,6 +596,7 @@ class Run:
         p = plan(v, f, q, ground, half)
         if ground and v[:, 2].min() < p["ds"] * 0.5:
             v[:, 2] -= p["ds"] * 0.3      # press contact patches into the floor
+            inner = [q - [0, 0, p["ds"] * 0.3] for q in inner]
             for w in wheels:
                 w["c"] = [*w["c"][:2], w["c"][2] - p["ds"] * 0.3]
             p = plan(v, f, q, ground, half)
@@ -574,7 +607,7 @@ class Run:
         wheels = [wheels[k] for k in keep]
         iters = QUALITY[q]["iters"]
         write_case(self.case, v, case_f, p, speed, ground, bool(P.get("moving_ground", True)),
-                   iters, self.cores, rho, wheels, part)
+                   iters, self.cores, rho, wheels, part, inner)
 
         self.stage, self.progress = "Building the air mesh", 0.05
         self._sh("blockMesh")
@@ -589,6 +622,8 @@ class Run:
         txt = (self.case / "log.snappyHexMesh").read_text(errors="ignore")
         m = re.findall(r"cells:\s*(\d+)", txt)
         cells = int(m[-1]) if m else 0
+        if (self.case / "system/topoSetDict").exists():
+            self._sh("topoSet", parallel=True)
         for d in (sorted(self.case.glob("processor*")) if par else [self.case]):
             shutil.copytree(self.case / "0.orig", d / "0", dirs_exist_ok=True)
 

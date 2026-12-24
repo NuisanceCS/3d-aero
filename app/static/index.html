@@ -64,12 +64,23 @@
     </div>
     <p id="wheelNote" class="hint"></p>
     <div id="wheelOpts" hidden>
-      <label class="field"><span>Diameter</span><span class="unit"><input id="whD" type="number" step="5" min="1"><i>mm</i></span></label>
-      <label class="field"><span>Width</span><span class="unit"><input id="whW" type="number" step="5" min="1"><i>mm</i></span></label>
-      <label class="field"><span>Front axle, from nose</span><span class="unit"><input id="whF" type="number" step="10"><i>mm</i></span></label>
-      <label class="field"><span>Rear axle, from nose</span><span class="unit"><input id="whR" type="number" step="10"><i>mm</i></span></label>
-      <label class="field"><span>Inset from body side</span><span class="unit"><input id="whI" type="number" step="5"><i>mm</i></span></label>
-      <button id="whFit">Fit to the car again</button>
+      <div id="tyreOpts">
+        <label class="field"><span>Wheel size</span><select id="whRim"></select></label>
+        <label class="field"><span>Tire size</span><select id="whTyre"></select></label>
+        <div id="tyreOwn" hidden>
+          <label class="field"><span>Tire width</span><span class="unit"><input id="whTW" type="number" step="5" min="100" max="500"><i>mm</i></span></label>
+          <label class="field"><span>Sidewall</span><span class="unit"><input id="whTS" type="number" step="5" min="15" max="100"><i>%</i></span></label>
+        </div>
+      </div>
+      <div id="ownOpts">
+        <label class="field"><span>Diameter</span><span class="unit"><input id="whOD" type="number" step="5" min="1"><i>mm</i></span></label>
+        <label class="field"><span>Width</span><span class="unit"><input id="whOW" type="number" step="5" min="1"><i>mm</i></span></label>
+      </div>
+      <p id="whHint" class="hint">Drag a wheel to move it. The other side always matches.</p>
+      <label class="check"><input id="whLink" type="checkbox" checked> Move front and rear together</label>
+      <label class="field"><span>Wheelbase</span><span class="unit"><input id="whB" type="number" step="5" min="1"><i>mm</i></span></label>
+      <label class="field" id="whIn"><span>Sunk into the arch</span><span class="unit"><input id="whI" type="number" step="1"><i>mm</i></span></label>
+      <button id="whFit">Center in the arches</button>
     </div>
   </section>
 

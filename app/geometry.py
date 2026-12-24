@@ -646,6 +646,33 @@ def frontal_area(v, f, px=1600):
     return float((m.sum() + ndimage.binary_erosion(m).sum()) / 2 * s * s)
 
 
+def hollows(v, f, half=False):
+    """Points well inside the spaces a model encloses, counting gaps up to about 1% of its length as closed.
+
+    Game models are shells of loose panels. Whether air finds its way through a seam would otherwise depend on
+    where the mesh lines happen to fall, and that makes two designs hard to compare."""
+    lo, hi = v.min(0), v.max(0)
+    h = float((hi - lo).max()) / 180
+    pts = _sample(v, f, 0.35 * h)[0]
+    o = lo - 3.5 * h
+    s = np.zeros(np.ceil((hi - lo) / h).astype(int) + 8, bool)
+    s[tuple(((pts - o) / h).astype(int).T)] = True
+    free = ~ndimage.binary_dilation(s)
+    lab, _ = ndimage.label(free)
+    n = np.bincount(lab.ravel())
+    n[[0, lab[0, 0, 0]]] = 0
+    if half:
+        lab[:, : int(np.ceil(-o[1] / h)) + 2] = 0      # only the y > 0 side is simulated
+    out = []
+    for i in np.argsort(-n)[:4]:
+        if n[i] * h ** 3 < 0.01 * np.prod(hi - lo):
+            break
+        deep = ndimage.distance_transform_edt(lab == i)
+        if deep.max() > 2:
+            out.append(o + (np.array(np.unravel_index(deep.argmax(), deep.shape)) + 0.5) * h)
+    return out
+
+
 def write_stl(path, v, f, name="model"):
     p = v[f].astype(np.float32)
     n = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
