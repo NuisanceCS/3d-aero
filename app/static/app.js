@@ -1,5 +1,5 @@
 import * as V from '/viewer.js';
-import { Live, supported } from '/live.js';
+import { Live, cellsFor, supported } from '/live.js';
 import { RIMS, tyresFor, tyreTall, pickTyre } from '/wheels.js';
 import * as P from '/parts.js';
 import { History } from '/history.js';
@@ -30,7 +30,7 @@ let modelId = null, modelVer = null, runId = null, viewMode = 'drag', shown = nu
 let focus = null, focusAt = null;       // on: the box around one part, { c, size }. focusAt: where it was last, to use again
 try { focusAt = JSON.parse(localStorage.getItem('focus')); } catch { /* start fresh */ }
 let last = localStorage.getItem('last-result');        // the result to go back to
-let kind = 'car', quality = 'quick', scale = 0.001, base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+let kind = 'car', quality = navigator.hardwareConcurrency > 8 ? 'quick' : 'draft', scale = 0.001, base = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
 let picked = new Set(), metric = 'drag', nameTouched = false;
 const cache = new Map();
 
@@ -279,7 +279,7 @@ function trySync() {
   const list = spots(), k = list.length, one = k === 1;
   for (const a of 'ZXA') $(`tr${a}s`).disabled = $('tr' + a).value === '1';
   const took = state.runs.filter(r => r.status === 'done' && r.params.quality === quality && (r.params.focus || r.params.parts?.length)).map(r => r.result.seconds).sort((a, b) => a - b);
-  const each = took.length ? took[took.length >> 1] : quality === 'quick' ? 240 : null, min = each && Math.max(1, Math.round((k + 1) * each / 60));
+  const each = took.length ? took[took.length >> 1] : { quick: 240, draft: 80 }[quality] ?? null, min = each && Math.max(1, Math.round((k + 1) * each / 60));
   const trouble = k > 30 ? 'That\'s more than 30 spots. Try fewer.' : grounded() && lowest(list) < 0 ? 'The lowest spot is in the road. Raise the part or put the heights closer together.' : '';
   $('trNote').textContent = trouble || `${one ? 'Runs the model with the part and without it' : `Runs all ${k} spots, plus one without the part`}, so you see what the part changes.`
     + (min ? ` About ${min < 90 ? `${min} min` : `${fmt(min / 60, 2)} hours`} at ${quality[0].toUpperCase() + quality.slice(1)}.` : '');
@@ -293,6 +293,7 @@ const KIND = {
   other: 'Hangs in open air with nothing around it.',
 };
 const QUAL = {
+  draft: 'A first look, in a minute or two. Can be off by a fifth.',
   quick: 'A rough answer, for checking the setup.',
   standard: 'Good for comparing designs.',
   fine: 'For final numbers. Uses several GB of memory.',
@@ -470,7 +471,9 @@ V.setCalm($('calm').value / 100);
 $('sway').value = localStorage.getItem('sway') ?? 30;
 $('sway').oninput = () => { if (live) live.sway = $('sway').value / 100; localStorage.setItem('sway', $('sway').value); };
 $('moving').onchange = () => { remember(); if (live) { stopLive(); startLive(); } };
-$('count').value = localStorage.getItem('count') ?? 40000;
+$('count').value = localStorage.getItem('count') ?? (+localStorage.getItem('cardSpeed') < 6e8 && localStorage.getItem('cardSpeed') ? 15000 : 40000);
+$('detail').value = localStorage.getItem('detail') ?? 'auto';
+$('detail').onchange = () => { localStorage.setItem('detail', $('detail').value); if (live) { stopLive(); startLive(); } };
 const showCount = () => { $('countText').textContent = (+$('count').value).toLocaleString('en-US'); };
 $('count').oninput = () => { live?.setCount(+$('count').value); localStorage.setItem('count', $('count').value); showCount(); };
 showCount();
@@ -766,7 +769,7 @@ function wingNote(p, ax) {
 function legend(r) {
   $('modes').hidden = $('legend').hidden = false;
   press('modes', viewMode);
-  $('calmRow').hidden = viewMode !== 'lines'; $('countRow').hidden = $('swayRow').hidden = true;
+  $('calmRow').hidden = viewMode !== 'lines'; $('countRow').hidden = $('swayRow').hidden = $('detailRow').hidden = true;
   V.drawLegend($('legBar'));
   const plane = r.params.kind === 'plane';
   document.querySelector('#modes [data-v=down]').textContent = r.params.ground ? 'Downforce' : 'Lift';
@@ -817,15 +820,26 @@ async function startLive() {
   try {
     $('live3d').hidden = false;
     inAir = airKey(); began = JSON.stringify({ ...setupNow(), ...APART });
-    live = await Live.create($('live3d'), liveModel(), {
+    const most = kind === 'plane' ? 7e6 : 6e6;           // wings are thin, so they need smaller cells
+    const want = $('detail').value, known = +localStorage.getItem('cardSpeed');
+    const make = budget => Live.create($('live3d'), liveModel(), {
       count: +$('count').value,
-      budget: kind === 'plane' ? 7e6 : 6e6,           // wings are thin, so they need smaller cells
+      budget,
       grip: kind !== 'plane', speed: speedMs(), nu: 1.48e-5 * 1.225 / Math.max(0.05, n('rho')),
       onLost: () => { stopLive(); notice('The graphics card stopped the live wind. Press Play to try again.', 'bad'); } });
+    let sim = await make(want === 'low' ? 7e5 : want === 'high' ? most : known ? cellsFor(known, most) : 1e6);
+    if (want === 'auto' && !known) {           // the first time: see how fast this computer is
+      const speed = await sim.trial();
+      localStorage.setItem('cardSpeed', Math.round(speed));
+      sim.destroy(); sim = await make(cellsFor(speed, most));
+      if (speed < 6e8 && !localStorage.getItem('count')) { $('count').value = 15000; showCount(); sim.setCount(15000); }
+    }
+    live = sim;
+    if ((+localStorage.getItem('cardSpeed') || 1e9) < 6e8) live.sharp = 1;            // fewer pixels on a slow card
     live.running = true; live.sway = $('sway').value / 100;
     V.setLive(live, speedMs);
     live.showParts(V.setParts(partsOn().map(p => spec(p))));
-    $('modes').hidden = true; $('legend').hidden = $('calmRow').hidden = $('countRow').hidden = $('swayRow').hidden = false; $('legNote').hidden = true;
+    $('modes').hidden = true; $('legend').hidden = $('calmRow').hidden = $('countRow').hidden = $('swayRow').hidden = $('detailRow').hidden = false; $('legNote').hidden = true;
     $('legTitle').textContent = 'Energy the air has lost to drag';
     $('legLo').textContent = 'None'; $('legMid').textContent = 'Half'; $('legHi').textContent = 'All';
     const g = $('legBar').getContext('2d'), k = g.createLinearGradient(0, 0, $('legBar').width, 0);
@@ -989,6 +1003,7 @@ function results(r) {
   if (!q.steady) warn.push(`The airflow never fully settled. Drag was still moving by about ±${(f.wob * 100).toFixed(1)}%, so treat small differences with care.`);
   if (q.reynolds < 1e5) warn.push('This is small or slow enough that real air may flow more smoothly than the test assumes. Expect less accurate numbers.');
   if (r.params.focus || r.params.parts?.length) warn.push('This was a focused test. Trust the difference between two tests with the same box more than the total, because the rest of the model was done roughly.');
+  else if (r.params.quality === 'draft') warn.push('Draft quality is only a first look, and can be off by a fifth.');
   else if (r.params.quality === 'quick') warn.push('Quick quality is only a rough answer.');
   if (f.plane && !r.params.wing_area) warn.push('Cd and Cl use the whole area seen from above. Enter the wing area to match published figures.');
   if (warn.length) box.append(el('div', { className: 'warnbox' }, ...warn.map((w, i) =>

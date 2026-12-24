@@ -147,7 +147,7 @@
   <section>
     <h2>Quality</h2>
     <div class="seg" id="quality" role="group" aria-label="Quality">
-      <button data-v="quick">Quick</button><button data-v="standard">Standard</button><button data-v="fine">Fine</button>
+      <button data-v="draft">Draft</button><button data-v="quick">Quick</button><button data-v="standard">Standard</button><button data-v="fine">Fine</button>
     </div>
     <p id="qualityNote" class="hint"></p>
     <label class="check" id="focusRow"><input type="checkbox" id="focus"> Focus on one part</label>
@@ -183,6 +183,7 @@
       <p id="legNote" hidden></p>
       <label id="calmRow">Undisturbed air<input id="calm" type="range" min="0" max="100" value="30" aria-label="How visible undisturbed air is"></label>
       <label id="swayRow">Natural drift<input id="sway" type="range" min="0" max="100" value="30" aria-label="How much particles drift about by themselves" title="Small random eddies, like real air. Changes how the particles look, not the air or the drag."></label>
+      <label id="detailRow">Detail<select id="detail" title="Auto picks what this computer can keep moving. Low is quickest, for slow computers."><option value="auto">Auto</option><option value="low">Low</option><option value="high">High</option></select></label>
       <label id="countRow"><span>Particles</span><b id="countText"></b><input id="count" type="range" min="5000" max="200000" step="5000" value="40000" aria-label="Number of particles"></label></div>
     <div id="empty"><h2>Add a model to start</h2><p>Drop a 3D file anywhere in this window.</p></div>
     <div id="toast" hidden role="status"></div>

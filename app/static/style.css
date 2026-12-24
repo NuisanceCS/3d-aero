@@ -106,7 +106,7 @@ main { min-width: 0; height: 100vh; }
 #legend p { margin: 6px 0 0; color: var(--ink2); }
 #legend p b { color: var(--ink); }
 #legend div { display: flex; justify-content: space-between; color: var(--ink2); }
-#calmRow, #swayRow, #countRow { display: block; margin-top: 8px; }
+#calmRow, #swayRow, #countRow, #detailRow { display: block; margin-top: 8px; }
 #calmRow { padding-top: 7px; border-top: 1px solid var(--line); }
 #countRow b { float: right; font-weight: 400; color: var(--ink2); font-variant-numeric: tabular-nums; }
 #calmRow input, #swayRow input, #countRow input { display: block; margin: 3px 0 0; }
@@ -177,3 +177,4 @@ dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 #partGrip .halo { stroke: var(--panel); stroke-width: 7; pointer-events: none; }
 #partGrip .ink { stroke: #f2b33d; stroke-width: 3; pointer-events: none; }
 #partGrip .arrow:hover .ink, #partGrip .on .ink { stroke: var(--accent); }
+#detailRow select { float: right; width: auto; padding: 1px 6px; }

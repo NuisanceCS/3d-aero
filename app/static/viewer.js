@@ -69,6 +69,7 @@ export function drawLegend(cv) {
   }
 }
 
+let awake = 0, drawn = 0, lastView = '';
 const partMesh = new Map();        // id: { pos, idx, sealed, geo }, kept because big ones are slow to rebuild
 let partsShown = [];
 function clearParts() {
@@ -76,6 +77,7 @@ function clearParts() {
   partsShown = [];
 }
 function clear() {
+  stir();
   clearParts();
   if (body) stage.remove(body);        // kept, because big models are slow to rebuild
   stage.remove(arranger.group);
@@ -412,6 +414,7 @@ export function topAt(x0, x1) {
   return top;
 }
 function drawParts(list) {
+  stir();
   for (const p of list) {
     const meshes = placeParts([p]).map(q => {
       const m = new THREE.Mesh(partMesh.get(p.key).geo, new THREE.MeshStandardMaterial({ roughness: 0.7, side: THREE.DoubleSide,
@@ -533,7 +536,7 @@ export function liveScene() {
   return { pos: all, idx, partsFrom, spans, ids, sealed, ground: placed.ground, wheels: wheelList(), own: wheels?.own, owner,
     box: { min: box.min.toArray(), max: box.max.toArray() } };
 }
-export function setLive(sim, speed) { live = sim; if (speed) liveSpeed = speed; }
+export function setLive(sim, speed) { live = sim; stir(); if (speed) liveSpeed = speed; }
 
 // ---- results
 export function unpack(buf) {
@@ -684,8 +687,11 @@ function resize() {
 }
 new ResizeObserver(resize).observe(canvas.parentElement);
 resize();
-export function onTheme(fn) { dark.addEventListener('change', () => { buildRamp(); fn(); }); }
+export function onTheme(fn) { dark.addEventListener('change', () => { buildRamp(); fn(); stir(); }); }
 const rgb = c => { const k = new THREE.Color(c).convertLinearToSRGB(); return [k.r, k.g, k.b]; };
+// The picture is only redrawn when something on it could have changed, so an idle window costs next to nothing
+const stir = () => { awake = performance.now() + 700; };
+for (const k of ['pointermove', 'pointerdown', 'pointerup', 'wheel', 'keydown', 'input', 'change', 'click', 'resize', 'focus']) addEventListener(k, stir, { capture: true, passive: true });
 let prev = 0;
 renderer.setAnimationLoop(t => {
   const dt = (t - prev) / 1000;
@@ -709,6 +715,11 @@ renderer.setAnimationLoop(t => {
     camera.position.add(step); controls.target.add(step);
     if (w.t === 1) tween = null;
   }
+  const view = camera.matrixWorld.elements.join() + camera.position.toArray().join() + camera.quaternion.toArray().join() + canvas.width + ',' + canvas.height;
+  if (view !== lastView || tween || particles) stir();
+  lastView = view;
+  if (performance.now() > awake && performance.now() - drawn < 1000) return;      // once a second regardless, in case something was missed
+  drawn = performance.now();
   arranger.frame(!!tween);
   wheelDrag.frame(); partDrag.frame();
   if (floor) for (const p of floor.parts) p.visible = camera.position.z > floor.z;

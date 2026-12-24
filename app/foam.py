@@ -30,6 +30,7 @@ CORES = max(1, min(8, (os.cpu_count() or 2) // 4 * 2))   # physical cores, even 
 
 # cells: rough mesh size to aim for. iters: most solver steps allowed. focus: cells for the box in a focused test.
 QUALITY = {
+    "draft": {"cells": 50_000, "iters": 140, "focus": 90_000},
     "quick": {"cells": 250_000, "iters": 300, "focus": 350_000},
     "standard": {"cells": 700_000, "iters": 500, "focus": 900_000},
     "fine": {"cells": 2_000_000, "iters": 800, "focus": 2_200_000},
@@ -148,8 +149,9 @@ def plan(v, f, quality, ground, half=False, focus=None):
     z1 = hi[2] + side
 
     # Mesh size is dominated by cells near the skin, so work back from that
-    ds = math.sqrt(skin * (0.5 if half else 1) * 20 / QUALITY[quality if focus is None else "standard" if quality == "fine" else "quick"]["cells"])
-    ds = min(ds, sa / 12)
+    ds = math.sqrt(skin * (0.5 if half else 1) * 20 / QUALITY[quality if focus is None else {"fine": "standard", "draft": "draft"}.get(quality, "quick")]["cells"])
+    light = quality == "draft"
+    ds = min(ds, sa / (11 if light else 12))
     more = 0
     if focus is not None:
         # The box's cells come from its size alone, not from what's in it, so a car with and without a part gets the
@@ -169,7 +171,7 @@ def plan(v, f, quality, ground, half=False, focus=None):
     y1 = cells[1] * d0 / (1 if half else 2)
     z1 = z0 + cells[2] * d0
     return dict(lo=lo, hi=hi, size=size, area=area, sa=sa, big=big, skin=skin,
-                half=half, box=(x0, x1, 0.0 if half else -y1, y1, z0, z1), cells=cells, ds=ds, level=n, more=more, focus=focus,
+                half=half, box=(x0, x1, 0.0 if half else -y1, y1, z0, z1), cells=cells, ds=ds, level=n, more=more, focus=focus, light=light,
                 planform=geo.frontal_area(v[:, [2, 0, 1]], f))
 
 
@@ -265,15 +267,15 @@ castellatedMeshControls {{
   locationInMesh ({x0 + 0.37 * ds * 2 ** n} {y0 + 0.41 * ds * 2 ** n} {z1 - 0.43 * ds * 2 ** n});
   {f"locationsOutsideMesh ({' '.join(_vec(q) for q in inner)}); useLeakClosure true;" if len(inner) else ""}
 }}
-snapControls {{ nSmoothPatch 3; tolerance 2.0; nSolveIter 50; nRelaxIter 5;
-  nFeatureSnapIter 10; implicitFeatureSnap false; explicitFeatureSnap true; multiRegionFeatureSnap false; }}
+snapControls {{ nSmoothPatch 3; tolerance 2.0; nSolveIter {25 if p["light"] else 50}; nRelaxIter 5;
+  nFeatureSnapIter {5 if p["light"] else 10}; implicitFeatureSnap false; explicitFeatureSnap true; multiRegionFeatureSnap false; }}
 addLayersControls {{
-  relativeSizes true; layers {{ "(body.*|wheel.*)" {{ nSurfaceLayers 3; }} }}
+  relativeSizes true; layers {{ "(body.*|wheel.*)" {{ nSurfaceLayers {2 if p["light"] else 3}; }} }}
   expansionRatio 1.25; finalLayerThickness 0.45; minThickness 0.08;
   nGrow 0; featureAngle 160; slipFeatureAngle 30; nRelaxIter 3;
   nSmoothSurfaceNormals 1; nSmoothNormals 3; nSmoothThickness 10;
   maxFaceThicknessRatio 0.5; maxThicknessToMedialRatio 0.3; minMedialAxisAngle 90;
-  nBufferCellsNoExtrude 0; nLayerIter 30; nRelaxedIter 15;
+  nBufferCellsNoExtrude 0; nLayerIter {12 if p["light"] else 30}; nRelaxedIter {6 if p["light"] else 15};
 }}
 meshQualityControls {{
   maxNonOrtho 65; maxBoundarySkewness 20; maxInternalSkewness 4; maxConcave 80;
@@ -314,8 +316,9 @@ rim{k} {{ cellZone rim{k}; active yes; nonRotatingPatches ({' '.join(['body', *c
     if ground:
         xs, yy, zz = air_grid(p)
         spots = " ".join(f"({x:.5g} {y:.5g} {z:.5g})" for y in yy for z in zz for x in xs)
-        air = "air { type probes; libs (sampling); writeControl onEnd; fields (U); fixedLocations true; " \
-              f"interpolationScheme cellPoint; includeOutOfBounds true; verbose false; probeLocations ({spots}); }}"
+        # As a cloud rather than probes: those can take most of a minute to find their cells
+        air = "air { type sets; libs (sampling); writeControl onEnd; fields (U); interpolationScheme cellPoint; setFormat raw; " \
+              f"sets {{ grid {{ type cloud; axis xyz; points ({spots}); }} }} }}"
     vtk = "surfaceFormat vtk; formatOptions { vtk { legacy true; format ascii; precision 5; } }"
     w("system/controlDict", "dictionary", f"""
 application simpleFoam; startFrom latestTime; startTime 0; stopAt endTime; endTime {iters};
@@ -559,12 +562,14 @@ def export_view(case: Path, out: Path, speed, half=False, air=None):
             add("line_pos", np.concatenate(pts), "float32")
             add("line_u", np.concatenate(u), "float32")
             add("line_start", start, "uint32")
-    s = _latest(case, "air", "U") if air else None
+    s = _latest(case, "air", "grid_U.xy") if air else None
     if s:
-        nums = s.read_text(errors="ignore").rstrip().rsplit("\n", 1)[-1].replace("(", " ").replace(")", " ").split()[1:]
         xs, ys, zs = air
-        u = np.array(nums, dtype=np.float64).reshape(len(ys), len(zs), len(xs), 3) / speed
-        u[np.abs(u).max(-1) > 1e3] = np.nan          # inside the car
+        d = np.loadtxt(s, ndmin=2)            # x y z, then the wind there. Points inside the car are missing
+        u = np.full((len(ys), len(zs), len(xs), 3), np.nan)
+        at = [np.abs(d[:, k, None] - np.asarray(g)).argmin(1) for k, g in ((1, ys), (2, zs), (0, xs))]
+        u[tuple(at)] = d[:, 3:6] / speed
+        u[np.abs(u).max(-1) > 1e3] = np.nan
         add("air_grid", [len(xs), len(ys), len(zs), xs[0], zs[0], xs[1] - xs[0]], "float32")
         add("air_y", ys, "float32")
         add("air_ux", u[..., 0], "float32")
@@ -727,6 +732,7 @@ class Run:
         for d in (sorted(self.case.glob("processor*")) if par else [self.case]):
             shutil.copytree(self.case / "0.orig", d / "0", dirs_exist_ok=True)
 
+        self._sh("renumberMesh", "-overwrite", parallel=True)       # neighbours close together in memory: quicker steps
         self.stage, self.progress = "Starting the wind", 0.4
         self._sh("potentialFoam", "-writephi", parallel=True)
         self.stage = "Blowing air"
